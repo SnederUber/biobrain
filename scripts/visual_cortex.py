@@ -58,7 +58,7 @@ MAX_PIXELS = 40_000_000
 MAX_CONCEPTS = 1000
 DISK_MAX_IMAGE_PIXELS = 200_000_000
 TIME_SCALE = 1000.0
-PHASE2_START_STEPS = 8000
+PHASE2_START_STEPS = 25000
 
 
 def _no_grad(fn):
@@ -124,22 +124,14 @@ def _v1_auto_caption(u8_chw):
     elif sat > 0.34:
         tags.append("colorful vibrant")
 
-    if flat_ratio > 0.52 and (sat > 0.22 or edge_hi > 0.04):
-        tags.append("anime illustration drawing art")
+    # Only emit objective visual lighting/palette tags — NEVER guess "anime"/"girl"/"character" on uncaptioned disk images!
+    if flat_ratio > 0.58 and sat > 0.28:
+        tags.append("stylized art")
     else:
         tags.append("photo realistic photograph")
 
+    # Sky + ground landscape cue
     H, W = r.shape
-    skin = (r > 0.42) & (r > g * 1.06) & (g > b * 1.04) & ((r - b) > 0.08)
-    center_skin = skin[int(H * 0.14):int(H * 0.68), int(W * 0.24):int(W * 0.76)].float().mean().item()
-    side_skin = (
-        skin[:, :int(W * 0.20)].float().mean().item() + skin[:, int(W * 0.80):].float().mean().item()
-    ) * 0.5
-    if center_skin > 0.12 and center_skin > side_skin * 1.5:
-        tags.append("solo portrait face character person girl")
-    elif (center_skin + side_skin) > 0.16:
-        tags.append("people group scene")
-
     top_blue = ((b[:int(H * 0.32)] > r[:int(H * 0.32)] * 1.12) & (b[:int(H * 0.32)] > 0.38)).float().mean().item()
     bot_green = ((g[int(H * 0.62):] > r[int(H * 0.62):] * 1.03) & (g[int(H * 0.62):] > b[int(H * 0.62):] * 1.03)).float().mean().item()
     if top_blue > 0.25 and bot_green > 0.12:
@@ -848,9 +840,9 @@ class VisualLearningCortex:
             bank = list(self.train_bank)
         steps_now = self.flow_steps
 
-        # Curriculum Phase 1 (steps < 8,000): train cleanly on HuggingFace captioned base first!
-        # Curriculum Phase 2 (steps >= 8,000): 50% HF base + 50% user's 46,999-image dataset!
-        use_hf = (n_hf >= 16) and (steps_now < PHASE2_START_STEPS or n_disk == 0 or random.random() < 0.50)
+        # Curriculum Phase 1 (steps < 25,000): train cleanly on HuggingFace captioned base!
+        # Curriculum Phase 2 (steps >= 25,000): 80% HF base + 20% user's 46,999-image dataset!
+        use_hf = (n_hf >= 16) and (steps_now < PHASE2_START_STEPS or n_disk == 0 or random.random() < 0.80)
         if use_hf:
             # Always sample exact fixed batch_size=64 so cuDNN never re-autotunes on growing bank sizes!
             picks = random.sample(hf, self.batch_size) if n_hf >= self.batch_size else random.choices(hf, k=self.batch_size)
