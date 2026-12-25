@@ -1,0 +1,33 @@
+# Build artifacts
+build/
+build_cpu/
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local scratch, private state, checkpoints, & datasets
+scratch/
+soul/
+checkpoints/
+dataset_train/
+.impeccable/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.log
+*.tmp
+.env
+.env.*

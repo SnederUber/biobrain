@@ -1,0 +1,114 @@
+science|Photosynthesis
+science|Plate tectonics
+science|CRISPR
+science|Standard Model
+science|Black hole
+science|Entropy
+science|Periodic table
+science|Mitochondrion
+science|DNA
+science|Vaccine
+science|Antibiotic resistance
+science|Climate change
+science|Photovoltaic effect
+science|Lithium-ion battery
+science|Nuclear fission
+science|Epidemiology
+science|Immune system
+science|Neuron
+science|Synapse
+science|Sleep
+math|Prime number
+math|Linear algebra
+math|Probability theory
+math|Statistics
+math|Calculus
+math|Algorithm
+math|Cryptography
+math|Graph theory
+math|Information theory
+math|Game theory
+computing|Machine learning
+computing|Computer
+computing|Internet
+computing|Operating system
+computing|Database
+computing|Compiler
+computing|Public-key cryptography
+computing|World Wide Web
+computing|Artificial intelligence
+computing|Open-source software
+earth|Water cycle
+earth|Atmosphere of Earth
+earth|Biodiversity
+earth|Ocean
+earth|Renewable energy
+earth|Soil
+earth|Earthquake
+earth|Solar System
+space|Moon
+space|Mars
+space|International Space Station
+space|Telescope
+space|Gravity
+history|Industrial Revolution
+history|Printing press
+history|Silk Road
+history|Scientific Revolution
+history|Roman Empire
+history|Renaissance
+history|Age of Enlightenment
+history|Cold War
+history|Berlin Wall
+history|European Union
+geography|Amazon rainforest
+geography|Alps
+geography|Nile
+geography|Pacific Ocean
+geography|Sahara
+geography|Geography of Germany
+civics|Democracy
+civics|Constitution
+civics|Human rights
+civics|Rule of law
+civics|Universal Declaration of Human Rights
+civics|Freedom of speech
+civics|Separation of powers
+civics|Election
+civics|Tax
+civics|Public health
+civics|Education
+economics|Inflation
+economics|Gross domestic product
+economics|Central bank
+economics|Supply and demand
+economics|International trade
+economics|Interest rate
+economics|Stock market
+health|Nutrition
+health|Physical exercise
+health|Mental health
+health|Circadian rhythm
+health|Cardiovascular disease
+health|Hygiene
+health|First aid
+health|Mediterranean diet
+culture|Wikipedia
+culture|Library
+culture|Classical music
+culture|Photography
+culture|Architecture
+culture|Poetry
+culture|Chess
+culture|Philosophy
+culture|Ethics
+culture|Linguistics
+culture|World Heritage Site
+culture|Newspaper
+culture|Museum
+culture|Bicycle
+culture|Football
+culture|Guitar
+culture|Coffee
+culture|Tea
+culture|Cooking
