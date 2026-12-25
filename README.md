@@ -13,7 +13,8 @@
 | **C++20 / CUDA Whole-Brain Core** | `src/`, `include/biobrain/`, `cuda/` | Biophysical Hodgkin-Huxley / spiking dynamics, glial homeostasis, episodic & semantic memory persistence, life/work simulation, CMake + CTest suite. |
 | **100B-Neuron HINGF Spiking Cortex** | `scripts/live_cortex.py` | 100B-neuron / 580T-synapse / 99B-glia Hierarchical Implicit Neural-Glial Field (`thalamus`, `pfc_cortex`, `cerebellum`, `basal_ganglia_go`, `hippocampus_ca3`), 65k-engram Hopfield CA3 with InfoNCE contrastive encoder, dopamine/ACh/5-HT neuromodulation, NREM/REM replay, dynamic min-spikes sweeps (`10B`–`1Qd`). |
 | **KSM-20B-V3 Native Language Cortex** | `scripts/neural_lang.py` | From-scratch PyTorch Multi-Head Latent Attention (MLA) + Shared/Routed MoE + SwiGLU + RoPE + Multi-Token Prediction (MTP) + Spiking-to-Language Prefix Coupling + native GRPO self-play + `NativeByteBPE` (0% UNK). |
-| **VisualFlowCortex V3 (Image Generation)** | `scripts/visual_cortex.py`, `scripts/art_cortex.py` | From-scratch `256×256` Space-to-Depth DiT-UNet with QK-Norm 8-head Flash Self-Attention, SwiGLU FFN, Adaptive CFG, EMA weights, Logit-Normal Rectified Flow, Multi-Scale Sobel edge loss, 36-step Heun ODE, plus 4K/8K/16K lossless output & optional 4-pass brushstroke painter. |
+| **VisualFlowCortex V5 (Image Generation)** | `scripts/visual_cortex.py`, `scripts/art_cortex.py` | From-scratch `32M` 2-stage Cascaded Diffusion (`64×64` CoordConv + 2D-Positional DiT-UNet → `256×256` Conditional Neural SR Refiner), Imagen dynamic thresholding, Adaptive CFG, EMA, Curriculum Pretraining (HuggingFace captioned base → user dataset), plus 4K/8K/16K export & optional 4-pass brushstroke painter. |
+| **Native Prefrontal Intent Cortex** | `scripts/intent_cortex.py` | Zero-external-LLM `<0.5ms` semantic prototype intent classifier across 8 cognitive pathways (`art_generation`, `code_automation`, `code_repair`, `math_proof`, `business_marketing`, `writing_essay`, `knowledge_reasoning`, `social_memory`). |
 | **Reasoning, Coding & Business Engines** | `scripts/brain_reasoner.py`, `neural_reasoner.py`, `code_synth.py`, `self_repair_agent.py`, `business_engine.py`, `writing_engine.py` | Symbolic algebra/number-theory prover, multi-hop spreading-activation reasoner, autonomous multi-turn Python/C++20 self-repair sandbox, financial/marketing operations, and grounded essay synthesis. |
 | **Live Chat & Studio UI** | `scripts/colab_chat_server.py`, `web/index.html` | SSE token streaming, collapsible thought traces, live 3D/HUD telemetry, clipboard image paste & file upload, Firm Knowledge Vault, and Google Drive checkpointing. |
 
@@ -54,9 +55,26 @@ node --test web/tests/chat.test.js
 
 ---
 
-## Notes on Weights & Data
+## Physical GPU Allocation vs. Effective Scale (Single 24 GB GPU)
+
+Explicitly storing 100B neurons and 580T multi-state synapses in FP16 would require ~4.64 PB of VRAM. BioBrain uses **HINGF (Hierarchical Implicit Neural-Glial Field)** — combining explicit focal spiking neurons with cortical-column population fields — so the entire stack runs on a single 24 GB GPU (~15 GB VRAM):
+
+| Component | Physical GPU Allocation | Effective Modeled Scale |
+|---|---|---|
+| **Explicit AdEx Spiking Neurons** | `8,388,608` (`2²³`) | High-resolution active focal spiking neurons |
+| **HINGF Cortical-Column Modules** | `1,048,576` (`2²⁰`) | `100B`-neuron cortical/cerebellar/subcortical sheet |
+| **Multi-State Synapse-Field Entries** | `1,048,576` (`2²⁰`) | `580T`-synapse density (`RRP`, `CaMKII`, spine, myelin) |
+| **Glial-Field Entries** | `1,048,576` (`2²⁰`) | `99B`-glia homeostatic/metabolic field (`ATP`, `DA`, `ACh`, `5-HT`) |
+| **Hopfield / Engram Address Space** | `16,777,216` (`2²⁴`) | Associative episodic/semantic memory |
+| **KSM-20B-V3 Language Cortex** | `229M` physical params | `21.6B` effective MoE capacity (`MLA + SwiGLU + MTP`) |
+| **VisualFlowCortex V5** | `32.0M` physical params | Cascaded `64×64` DiT-UNet + `256×256` Conditional SR |
+
+---
+
+## Notes on Weights, Data & Funding
 - This repository contains **source code only** — personal memory states (`soul/`), private checkpoints, and training image datasets are intentionally excluded.
 - When first launched, BioBrain initializes cleanly and trains its language, spiking, and visual cortices continuously from scratch.
+- **Support GPU Compute:** BioBrain is an independent open-source research project. If you'd like to help fund GPU/TPU training hours for open Apache-2.0 checkpoints, you can sponsor the project via the **Sponsor** button above (`.github/FUNDING.yml`).
 
 ## License
 Licensed under the [Apache License 2.0](LICENSE).
