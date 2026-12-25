@@ -409,6 +409,9 @@ def _mental_biobrain(W, H, seed, prompt, dev):
 
 def _detect_scene(prompt):
     l = prompt.lower()
+    # If the user asks for any character, person, animal, anime, or photo subject, ALWAYS route to neural VisualFlowCortex!
+    if any(k in l for k in ("anime", "girl", "boy", "woman", "man", "person", "people", "portrait", "face", "character", "dog", "cat", "animal", "car", "house", "food", "pokemon", "cartoon", "photo", "realistic")):
+        return "neural_imagination"
     if any(k in l for k in ("cyberpunk", "city", "skyline", "neon", "tokyo", "metropolis", "street")):
         return "cyberpunk_city"
     if any(k in l for k in ("space", "galaxy", "planet", "nebula", "cosmos", "universe", "saturn", "stars")):
@@ -594,28 +597,35 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
                 mental_ref = render_map[scene](work_w, work_h, seed, prompt, dev)
             source_note = f"3D GPU raymarched mental scene (`{scene}`)"
 
-        # Priority 3: Draw ANYTHING NEW via native from-scratch VisualFlowCortex V3 (Layer 3: 256px DiT-UNet)
+        # Priority 3: Draw ANYTHING NEW via native from-scratch VisualFlowCortex V5 (Cascaded 64px->256px DiT+SR)
         if mental_ref is None and visual_cortex is not None and visual_cortex.ready:
-            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=24, seed=seed, cfg_scale=4.0)
+            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=28, seed=seed, cfg_scale=4.0, sr_steps=10)
             if flow_im is not None:
                 # Preserve true 1:1 square aspect ratio so characters/faces are never stretched horizontally!
-                sq_work = min(work_w, work_h)
                 sq_target = min(target_w, target_h)
-                work_w, work_h = sq_work, sq_work
                 target_w, target_h = sq_target, sq_target
-                f_up = F.interpolate(
-                    flow_im.permute(2, 0, 1).unsqueeze(0),
-                    size=(work_h, work_w),
-                    mode="bicubic",
-                    align_corners=False,
-                )[0].permute(1, 2, 0).clamp(0.0, 1.0)
-                mental_ref = f_up
+                # Run MultiDiffusion Tiled Native Neural Synthesis directly at target 1080p/4K resolution (not plain Lanczos stretch!)
+                if hasattr(visual_cortex, "refine_tiled_native") and getattr(visual_cortex, "sr_steps", 0) >= 400 and getattr(visual_cortex, "sr_loss_ema", 1.0) < 0.22 and sq_target > 256:
+                    mental_ref = visual_cortex.refine_tiled_native(flow_im, sq_target, sq_target, steps=6, seed=seed)
+                    work_h, work_w = mental_ref.shape[0], mental_ref.shape[1]
+                    tile_tag = f" + Tiled Native Neural Synthesis ({work_w}×{work_h})"
+                else:
+                    sq_work = min(work_w, work_h)
+                    work_w, work_h = sq_work, sq_work
+                    mental_ref = F.interpolate(
+                        flow_im.permute(2, 0, 1).unsqueeze(0),
+                        size=(work_h, work_w),
+                        mode="bicubic",
+                        align_corners=False,
+                    )[0].permute(1, 2, 0).clamp(0.0, 1.0)
+                    tile_tag = ""
                 scene = "neural_visual_imagination"
                 pm = round(getattr(visual_cortex, "params_count", 0) / 1e6, 1)
-                stage_note = " — early in from-scratch training; will sharpen rapidly as steps climb" if visual_cortex.flow_steps < 10000 else ""
+                sr_st = getattr(visual_cortex, "sr_steps", 0)
+                phase = visual_cortex._curriculum_phase() if hasattr(visual_cortex, "_curriculum_phase") else "Base"
                 source_note = (
-                    f"Native from-scratch `VisualFlowCortex V4` ({pm}M 256×256 CoordConv + 2D-Positional 8×8 DiT-UNet + CFG + EMA, "
-                    f"{visual_cortex.flow_steps:,} training steps, 36-step Heun ODE, seed `{seed}`){stage_note}"
+                    f"Native from-scratch `VisualFlowCortex V5` ({pm}M Cascaded `64×64→256×256` DiT-UNet + Native 4× SR{tile_tag}, "
+                    f"{visual_cortex.flow_steps:,} base / {sr_st:,} SR steps, {phase}, seed `{seed}`)"
                 )
 
         if mental_ref is None:
