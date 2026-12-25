@@ -599,7 +599,7 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
 
         # Priority 3: Draw ANYTHING NEW via native from-scratch VisualFlowCortex V5 (Cascaded 64px->256px DiT+SR)
         if mental_ref is None and visual_cortex is not None and visual_cortex.ready:
-            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=32, seed=seed, cfg_scale=4.0, sr_steps=16)
+            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=32, seed=seed, cfg_scale=2.2, sr_steps=16)
             if flow_im is not None:
                 # Preserve true 1:1 square aspect ratio & clean full-image Stage-2 SR (zero noisy zoomed-in tile grain!)
                 sq_work = min(work_w, work_h)

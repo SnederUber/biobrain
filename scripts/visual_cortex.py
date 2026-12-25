@@ -1159,7 +1159,11 @@ class VisualLearningCortex:
                     x_b = torch.cat([x_cur, x_cur], dim=0)
                     with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                         v_uncond, v_cond = net(x_b, t_b, c_both).float().chunk(2, dim=0)
-                    return v_uncond + eff_cfg * (v_cond - v_uncond)
+                    v_cfg = v_uncond + eff_cfg * (v_cond - v_uncond)
+                    # CFG Rescaling (Lin et al., phi=0.7): prevents high CFG from posterizing into flat black/white blocks!
+                    std_c = v_cond.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+                    std_g = v_cfg.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+                    return 0.7 * (v_cfg * (std_c / std_g)) + 0.3 * v_cfg
 
                 dt = 1.0 / float(steps)
                 for s in range(steps):
