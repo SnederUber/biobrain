@@ -599,32 +599,25 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
 
         # Priority 3: Draw ANYTHING NEW via native from-scratch VisualFlowCortex V5 (Cascaded 64px->256px DiT+SR)
         if mental_ref is None and visual_cortex is not None and visual_cortex.ready:
-            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=28, seed=seed, cfg_scale=4.0, sr_steps=10)
+            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=32, seed=seed, cfg_scale=4.0, sr_steps=16)
             if flow_im is not None:
-                # Preserve true 1:1 square aspect ratio so characters/faces are never stretched horizontally!
+                # Preserve true 1:1 square aspect ratio & clean full-image Stage-2 SR (zero noisy zoomed-in tile grain!)
+                sq_work = min(work_w, work_h)
                 sq_target = min(target_w, target_h)
+                work_w, work_h = sq_work, sq_work
                 target_w, target_h = sq_target, sq_target
-                # Run MultiDiffusion Tiled Native Neural Synthesis directly at target 1080p/4K resolution (not plain Lanczos stretch!)
-                if hasattr(visual_cortex, "refine_tiled_native") and getattr(visual_cortex, "sr_steps", 0) >= 400 and getattr(visual_cortex, "sr_loss_ema", 1.0) < 0.22 and sq_target > 256:
-                    mental_ref = visual_cortex.refine_tiled_native(flow_im, sq_target, sq_target, steps=6, seed=seed)
-                    work_h, work_w = mental_ref.shape[0], mental_ref.shape[1]
-                    tile_tag = f" + Tiled Native Neural Synthesis ({work_w}×{work_h})"
-                else:
-                    sq_work = min(work_w, work_h)
-                    work_w, work_h = sq_work, sq_work
-                    mental_ref = F.interpolate(
-                        flow_im.permute(2, 0, 1).unsqueeze(0),
-                        size=(work_h, work_w),
-                        mode="bicubic",
-                        align_corners=False,
-                    )[0].permute(1, 2, 0).clamp(0.0, 1.0)
-                    tile_tag = ""
+                mental_ref = F.interpolate(
+                    flow_im.permute(2, 0, 1).unsqueeze(0),
+                    size=(work_h, work_w),
+                    mode="bicubic",
+                    align_corners=False,
+                )[0].permute(1, 2, 0).clamp(0.0, 1.0)
                 scene = "neural_visual_imagination"
                 pm = round(getattr(visual_cortex, "params_count", 0) / 1e6, 1)
                 sr_st = getattr(visual_cortex, "sr_steps", 0)
                 phase = visual_cortex._curriculum_phase() if hasattr(visual_cortex, "_curriculum_phase") else "Base"
                 source_note = (
-                    f"Native from-scratch `VisualFlowCortex V5` ({pm}M Cascaded `64×64→256×256` DiT-UNet + Native 4× SR{tile_tag}, "
+                    f"Native from-scratch `VisualFlowCortex V5` ({pm}M Cascaded `64×64→256×256` DiT-UNet + Native 4× SR, "
                     f"{visual_cortex.flow_steps:,} base / {sr_st:,} SR steps, {phase}, seed `{seed}`)"
                 )
 
@@ -700,7 +693,7 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     title_prefix = "Hand-Painted Visual Cortex Render" if n_strokes > 0 else "Brain Image Generation"
-    synth_verb = "synthesized natively" if ("Tiled Native Neural Synthesis" in source_note) else ("painted" if n_strokes > 0 else "imagined")
+    synth_verb = "painted" if n_strokes > 0 else "synthesized at 256×256 & exported"
     stroke_line = (
         f"- **Motor-Cortex Painting:** `{n_strokes:,}` physical edge-tangent brushstrokes across 4 passes (V1 visual residual `{err0}` → `{err1}`)\n"
         if n_strokes > 0

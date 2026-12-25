@@ -591,7 +591,14 @@ class VisualLearningCortex:
         return True
 
     def _update_lr(self):
-        lr = self.base_lr * float(self.flow_steps + 1) / 300.0 if self.flow_steps < 300 else self.base_lr
+        if self.flow_steps < 300:
+            lr = self.base_lr * float(self.flow_steps + 1) / 300.0
+        elif self.flow_steps > 20000:
+            # Gentle cosine decay after 20k steps so overnight training settles into crisp sharp details
+            prog = min(1.0, (self.flow_steps - 20000) / 40000.0)
+            lr = self.base_lr * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        else:
+            lr = self.base_lr
         for pg in self.opt.param_groups:
             pg["lr"] = lr
 
@@ -715,7 +722,7 @@ class VisualLearningCortex:
             "flow_loss": round(loss_val or self.flow_loss_ema, 4),
         }
 
-    def _compute_flow_loss(self, pred_v, target_v):
+    def _compute_flow_loss(self, pred_v, target_v, sharp=False):
         p = pred_v.float()
         tv = target_v.float()
         l_mse = F.mse_loss(p, tv)
@@ -723,6 +730,8 @@ class VisualLearningCortex:
         pgx, pgy = _sobel_edges(p)
         tgx, tgy = _sobel_edges(tv)
         l_edge_hi = 0.5 * (F.mse_loss(pgx, tgx) + F.mse_loss(pgy, tgy))
+        if sharp:
+            return 0.55 * l_mse + 0.30 * l_l1 + 0.15 * l_edge_hi
         return 0.78 * l_mse + 0.14 * l_l1 + 0.08 * l_edge_hi
 
     def _optim_step(self, opt, model, scaler):
@@ -929,15 +938,14 @@ class VisualLearningCortex:
                 self.flow_loss_ema = lv if self.flow_steps == 0 else (0.96 * self.flow_loss_ema + 0.04 * lv)
                 self.flow_steps += 1
 
-            # --- Stage 2: 64x64 -> 256x256 Conditional SR Refiner step (every 2 base steps) ---
-            if x256_cpu is not None and (self.flow_steps % 2 == 0):
+            # --- Stage 2: 64x64 -> 256x256 Conditional SR Refiner step (every step with crisp L1+Sobel loss!) ---
+            if x256_cpu is not None:
                 xh = x256_cpu.to(self.device, non_blocking=True)
                 if xh.shape[-1] != self.img_size:
                     xh = F.interpolate(xh, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
                 xl_small = F.interpolate(xh, size=(self.base_size, self.base_size), mode="area")
                 x_low = F.interpolate(xl_small, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False)
-                # Imagen Conditioning Augmentation: slight noise on x_low teaches SR256 to clean up Stage-1 imperfections!
-                x_low = (x_low + 0.04 * torch.randn_like(x_low)).clamp(-1.0, 1.0)
+                x_low = (x_low + 0.03 * torch.randn_like(x_low)).clamp(-1.0, 1.0)
                 Bs = xh.shape[0]
                 ts = torch.sigmoid(torch.randn((Bs,), device=self.device))
                 ns = torch.randn_like(xh)
@@ -949,7 +957,7 @@ class VisualLearningCortex:
                 self.sr_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                     pvs = self.sr_model(xts, x_low, ts)
-                    ls = self._compute_flow_loss(pvs, tvs)
+                    ls = self._compute_flow_loss(pvs, tvs, sharp=True)
                 if torch.isfinite(ls):
                     self._backward(ls, self.sr_scaler)
                     self._optim_step(self.sr_opt, self.sr_model, self.sr_scaler)
@@ -1180,20 +1188,21 @@ class VisualLearningCortex:
                 x64 = x.clamp(-1.0, 1.0)
                 x_low = F.interpolate(x64, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False).clamp(-1.0, 1.0)
 
-                # --- Stage 2: 64x64 -> 256x256 Conditional SR Refiner (SDEdit partial-flow from t=0.40, only once converged!) ---
+                # --- Stage 2: 64x64 -> 256x256 Full-Image Conditional SR Refiner (clean low-noise SDEdit from t=0.22!) ---
                 if self.sr_steps >= 400 and self.sr_loss_ema < 0.22 and sr_steps > 0:
                     sr = self.sr_ema
                     sr.eval()
-                    t_start = 0.40
+                    t_start = 0.22
+                    n_sr = max(14, int(sr_steps))
                     xs = (1.0 - t_start) * x_low + t_start * torch.randn((1, 3, self.img_size, self.img_size), generator=gen, device=self.device)
-                    dts = t_start / float(sr_steps)
-                    for s in range(sr_steps):
+                    dts = t_start / float(n_sr)
+                    for s in range(n_sr):
                         t1 = t_start - s * dts
                         t_b = torch.full((1,), t1, device=self.device)
                         with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                             v1 = sr(xs, x_low, t_b).float()
                         xs_e = xs - dts * v1
-                        if s < sr_steps - 1:
+                        if s < n_sr - 1:
                             t2 = torch.full((1,), max(1e-4, t1 - dts), device=self.device)
                             with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                                 v2 = sr(xs_e, x_low, t2).float()
