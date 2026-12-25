@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""
-live_cortex.py — Unified 1.14B-Param HINGF + 16.8M-AdEx + Modern Hopfield CA3
-Continuous Embodied 100B / 580T / 99B-Glia Full-Brain Cortex.
-
-Upgrades utilizing L4/L20/A100 VRAM (~9-11 GiB):
-  - Exact biological census floor:
-      * 100B neurons (19B Cerebral Cortex | 80B Cerebellum | 1B Brainstem/Subcortical)
-      * 580T 4-channel biophysical synapses (receptor AMPA/NMDA Mg2+ block, vesicle RRP, spine vol, CaMKII)
-      * 99B tripartite glia (35B Astrocytes [ATP+Glu] | 48B Oligodendrocytes [myelin] | 16B Microglia)
-  - 100% Full-Brain Hot-Cycle per Answer (ALL 100B neurons, 580T synapses, 99B glia swept!)
-  - 1,140,850,688+ trainable synaptic & engram parameters (rank=512 U,V = 1.074B + 67.1M sparse 4-ch engrams)
-  - 16,777,216 explicit AdEx spiking neurons with NMDA Mg2+ block + multi-band Theta/Alpha/Gamma oscillations
-  - GPU Modern Hopfield CA3 Associative Memory (1024-dim dense trigram+word attractors, multi-step recall)
-  - Hippocampal Sharp-Wave Ripple (SWR) Replay + Open-Ended Wikipedia Curiosity + Self-Testing + Drive Checkpoints
-Zero external pretrained AI weights.
-"""
 
 import hashlib
 import json
@@ -24,6 +8,8 @@ import random
 import shutil
 import threading
 import time
+
+import ckpt_io
 
 try:
     import torch
@@ -63,7 +49,6 @@ class LiveEmbodiedCortex:
         self.hopfield_cap = hopfield_cap
         self.hopfield_dim = hopfield_dim
 
-        # Exact biological census floor
         self.total_neurons = 100_000_000_000
         self.neurons_cortex = 19_000_000_000
         self.neurons_cerebellum = 80_000_000_000
@@ -71,7 +56,6 @@ class LiveEmbodiedCortex:
         self.total_synapses = 580_000_000_000_000
         self.total_glia = 99_000_000_000
 
-        # Anatomical module partitions (19% Cortex | 80% Cerebellum | 1% Subcortical)
         self.m_cortex = int(round(modules * 0.19))
         self.m_cereb = int(round(modules * 0.80))
         self.m_subcort = modules - self.m_cortex - self.m_cereb
@@ -90,7 +74,6 @@ class LiveEmbodiedCortex:
         self.visited_topics = set()
         self.frontier = list(CURIOSITY_TOPICS)
 
-        # 2D Simulated Embodied World (16x16 foraging & obstacle-avoidance grid)
         self.world_size = 16
         self.world_pos = [8, 8]
         self.world_obstacles = {(4, 4), (4, 5), (4, 6), (11, 3), (11, 4), (11, 5), (6, 11), (7, 11), (8, 11), (12, 12)}
@@ -98,7 +81,7 @@ class LiveEmbodiedCortex:
         self.world_foraged = 0
         self.world_bumps = 0
         self.circadian_phase = "Wake"
-        self.telemetry_history = []  # ring buffer (last 90 ticks) for live UI sparklines
+        self.telemetry_history = []
 
         self.body = {
             "vision": 0.65,
@@ -121,7 +104,7 @@ class LiveEmbodiedCortex:
         self.stats = {
             "ticks": 0,
             "chat_cycles": 0,
-            "max_spikes": 0,  # 0 = infinite / uncapped dynamic spikes
+            "max_spikes": 0,
             "neurons_cycled": int(self.total_neurons * coverage),
             "synapses_cycled_t": round((self.total_synapses * coverage) / 1e12, 1),
             "glia_cycled_b": round((self.total_glia * coverage) / 1e9, 2),
@@ -157,8 +140,7 @@ class LiveEmbodiedCortex:
         self.hopfield_labels = []
         self.hopfield_snippets = []
         self._topic_idx = 0
-        # Upgrade #6: Priority Dopamine Sleep Replay Buffer + 5-Region Circuitry telemetry
-        self.replay_buffer = []  # [(priority_da, label, text)]
+        self.replay_buffer = []
         self.region_activity = {
             "thalamus": 0.50,
             "pfc_cortex": 0.50,
@@ -229,8 +211,11 @@ class LiveEmbodiedCortex:
         if not os.path.exists(path):
             return False
         try:
-            data = torch.load(path, map_location="cpu", weights_only=False)
+            data = ckpt_io.load(path)
+            if data is None:
+                return False
             if data.get("version") != 3 or data.get("modules") != self.modules or data.get("rank") != self.rank:
+                ckpt_io.preserve(path, f"shape mismatch: version={data.get('version')} modules={data.get('modules')} rank={data.get('rank')}")
                 return False
             self.U.copy_(data["U"].to(self.device, dtype=self.dtype))
             self.V.copy_(data["V"].to(self.device, dtype=self.dtype))
@@ -261,6 +246,7 @@ class LiveEmbodiedCortex:
             return True
         except Exception as e:
             print(f"cortex checkpoint load skipped ({e})", flush=True)
+            ckpt_io.preserve(path, f"restore failed: {e}")
             return False
 
     def start(self, feed_dir="", soul_dir="", ckpt_dir="", on_study_callback=None, on_selftest_callback=None, on_replay_callback=None, on_checkpoint_callback=None):
@@ -277,33 +263,27 @@ class LiveEmbodiedCortex:
         self.stats["device"] = torch.cuda.get_device_name(0) if self.device.type == "cuda" else "CPU"
 
         M, r = self.modules, self.rank
-        # 1.074 BILLION trainable FP16 synaptic field parameters + eligibility traces (~4.3 GB VRAM)
         self.U = torch.randn((M, r), device=self.device, dtype=self.dtype) * 0.08
         self.V = torch.randn((M, r), device=self.device, dtype=self.dtype) * 0.08
         self.W_chan = torch.randn((4, r), device=self.device, dtype=self.dtype) * 0.25
         self.E_u = torch.zeros_like(self.U)
         self.E_v = torch.zeros_like(self.V)
 
-        # 99B Tripartite Glial Field (35B Astrocytes, 48B Oligodendrocytes, 16B Microglia)
         self.astro_atp = torch.ones((M,), device=self.device, dtype=self.dtype)
         self.astro_glu = torch.full((M,), 0.85, device=self.device, dtype=self.dtype)
         self.myelin = torch.ones((M,), device=self.device, dtype=self.dtype)
         self.creb = torch.full((M,), 0.15, device=self.device, dtype=self.dtype)
         self.microglia = torch.full((M,), 0.15, device=self.device, dtype=self.dtype)
 
-        # 580T 4-Channel Biophysical Synapse Field (receptor, vesicle RRP, spine vol, CaMKII)
         self.syn_receptor = torch.full((M,), 0.60, device=self.device, dtype=self.dtype)
         self.syn_vesicle_rrp = torch.full((M,), 0.90, device=self.device, dtype=self.dtype)
         self.syn_spine_vol = torch.full((M,), 0.50, device=self.device, dtype=self.dtype)
         self.syn_camkii = torch.full((M,), 0.15, device=self.device, dtype=self.dtype)
 
-        # 67.1M Sparse Exact Single-Synapse 4-Channel Residual Engram Table
         self.engram_delta = torch.zeros((self.engram_cap, 4), device=self.device, dtype=self.dtype)
 
-        # GPU Modern Hopfield CA3 Associative Memory (16,384 x 1,024 FP16)
         self.hopfield_mem = torch.zeros((self.hopfield_cap, self.hopfield_dim), device=self.device, dtype=self.dtype)
 
-        # Region-specialized plasticity gain (19B Cortex | 80B Cerebellum | 1B Subcortical)
         self.region_plasticity = torch.ones((M,), device=self.device, dtype=self.dtype)
         self.region_plasticity[: self.m_cortex] = 1.35
         self.region_plasticity[self.m_cortex : self.m_cortex + self.m_cereb] = 0.85
@@ -313,14 +293,12 @@ class LiveEmbodiedCortex:
         self.fa_vec = torch.randn((r,), device=self.device, dtype=self.dtype) * 0.5
         self.gwt_latent = torch.zeros((r,), device=self.device, dtype=torch.float32)
 
-        # 8.4M Explicit AdEx Spiking Tile with NMDA conductance
         self.h_v = torch.full((self.hot_tile,), -65.0, device=self.device, dtype=self.dtype)
         self.h_w = torch.zeros((self.hot_tile,), device=self.device, dtype=self.dtype)
         self.h_ge = torch.zeros((self.hot_tile,), device=self.device, dtype=self.dtype)
         self.h_nmda = torch.zeros((self.hot_tile,), device=self.device, dtype=self.dtype)
         self._v_reset = torch.tensor(-68.0, device=self.device, dtype=self.dtype)
 
-        # Upgrade #4: Native Learned Contrastive Semantic Encoder for Hopfield CA3 (1024 -> 512 -> 1024 residual)
         self.sem_enc = torch.nn.Sequential(
             torch.nn.Linear(self.hopfield_dim, 512, bias=False),
             torch.nn.GELU(),
@@ -340,7 +318,6 @@ class LiveEmbodiedCortex:
         return True
 
     def _encode_text(self, text, dim):
-        """Dense multi-scale word + character-trigram semantic encoder (zero external weights)."""
         vec = torch.zeros((dim,), device=self.device, dtype=torch.float32)
         s = text.lower()
         words = [w for w in s.split() if len(w) >= 2]
@@ -353,7 +330,6 @@ class LiveEmbodiedCortex:
             sign = 1.0 if (h[4] & 1) == 0 else -1.0
             vec[i1] += sign * 1.0
             vec[i2] += -sign * 0.6
-            # Character trigrams for morphological generalization (e.g. prime/primality, neuron/neural)
             if len(w) >= 4:
                 for k in range(0, min(len(w) - 2, 6)):
                     tri = w[k : k + 3]
@@ -376,7 +352,6 @@ class LiveEmbodiedCortex:
         return vec.to(self.dtype)
 
     def _semantic_embed(self, text):
-        """Learned contrastive semantic embedding (residual over multi-scale word+trigram base)."""
         base = self._encode_text(text, self.hopfield_dim).float()
         if hasattr(self, "sem_enc"):
             with torch.no_grad():
@@ -385,7 +360,6 @@ class LiveEmbodiedCortex:
         return base.to(self.dtype)
 
     def _train_contrastive_pair(self, text_a, text_b):
-        """Online InfoNCE contrastive step teaching Hopfield CA3 learned semantic similarity."""
         if not hasattr(self, "sem_enc") or not text_a or not text_b:
             return
         try:
@@ -416,10 +390,6 @@ class LiveEmbodiedCortex:
             pass
 
     def get_brain_prefix_vector(self):
-        """
-        Upgrade #2: Return a live (256,) neural state vector from the 100B-neuron HINGF cortex
-        (GWT attractor + 5-region firing rates + neuromodulators) to inject directly into KSM-20B-V3.
-        """
         if not self.ready or torch is None:
             return None
         with self.lock:
@@ -441,7 +411,6 @@ class LiveEmbodiedCortex:
             return vec
 
     def pop_priority_replay(self, k=3):
-        """Sample top-dopamine memories from the sleep replay buffer for NREM/REM KSM-20B-V3 consolidation."""
         with self.lock:
             if not self.replay_buffer:
                 return []
@@ -467,7 +436,6 @@ class LiveEmbodiedCortex:
 
     @torch.no_grad()
     def hopfield_recall(self, query_text, top_k=3, beta=12.0):
-        """Multi-step Modern Hopfield CA3 energy-minimization associative recall on GPU (learned contrastive semantics)."""
         n = len(self.hopfield_labels)
         if not self.ready or n == 0:
             return []
@@ -543,7 +511,6 @@ class LiveEmbodiedCortex:
 
     @torch.no_grad()
     def _flush_stats(self):
-        """Single batched GPU->CPU telemetry transfer + explicit 5-region circuitry readout."""
         c_end = self.m_cortex
         cb_end = self.m_cortex + self.m_cereb
         vals = torch.stack([
@@ -584,11 +551,9 @@ class LiveEmbodiedCortex:
         da, ach, ne = self.chem["DA"], self.chem["ACh"], self.chem["NE"]
         sht, cort, adeno = self.chem["5HT"], self.chem["Cort"], self.chem["Adeno"]
         mod_gate = (0.5 + 0.5 * da + 0.4 * ach + 0.3 * ne) * (1.0 - 0.35 * adeno)
-        # Theta-Gamma phase-amplitude oscillation coupling
         self.osc["phase"] = (self.osc["phase"] + 0.35) % (2.0 * math.pi)
         theta_mod = 1.0 + 0.12 * math.sin(self.osc["phase"])
 
-        # Single-shot full-GPU cuBLAS FP16 matvec across all target_m modules (zero Python wave loop!)
         u_all, v_all = self.U[:target_m], self.V[:target_m]
         my_a, atp_a, glu_a = self.myelin[:target_m], self.astro_atp[:target_m], self.astro_glu[:target_m]
         creb_a, mg_a = self.creb[:target_m], self.microglia[:target_m]
@@ -598,7 +563,6 @@ class LiveEmbodiedCortex:
         )
         rplas_a = self.region_plasticity[:target_m]
 
-        # Upgrade #6: Explicit Thalamocortical + Basal Ganglia D1/D2 Go-gate + Cerebellar error modulation
         thal_gate = 0.75 + 0.35 * ach + 0.20 * self.region_activity["thalamus"]
         bg_go_gate = 0.70 + 0.50 * da - 0.20 * cort
         cereb_err_corr = 1.0 + 0.15 * (0.5 - self.region_activity["cerebellum"])
@@ -608,7 +572,6 @@ class LiveEmbodiedCortex:
         drive.mul_(syn_gain).mul_((1.0 + 0.35 * ne) * theta_mod * cereb_err_corr)
         drive.mul_(14.0).add_(self.mod_rate[:target_m], alpha=4.5).clamp_(-20.0, 45.0)
 
-        # Zero-copy 8.4M Explicit AdEx Spiking Tile with voltage-dependent NMDA Mg2+ unblocking
         if target_m >= self.hot_tile:
             h_drive = drive[: self.hot_tile]
         else:
@@ -629,7 +592,6 @@ class LiveEmbodiedCortex:
         new_rate = torch.sigmoid(drive * 0.18)
         self.mod_rate[:target_m].mul_(0.72).add_(new_rate, alpha=0.28)
 
-        # Single vectorized CUDA pass for 4-channel synapse & tripartite glial dynamics
         rrp_a.mul_(1.0 - 0.16 * new_rate).add_(atp_a, alpha=0.12).clamp_(0.15, 1.0)
         cam_a.mul_(0.90).add_(new_rate * rec_a * rplas_a, alpha=0.14).clamp_(0.0, 1.0)
         spv_a.add_(0.014 * cam_a * creb_a - 0.004 * mg_a).clamp_(0.10, 2.0)
@@ -643,7 +605,6 @@ class LiveEmbodiedCortex:
 
         gwt_acc = torch.mv(u_all.t(), new_rate).float() / float(target_m)
 
-        # Heavy 4.3GB STDP eligibility + dopamine weight updates + microglia pruning (runs on converged cycle / ticks)
         rewires = 0
         prunes = 0
         if update_plasticity:
@@ -666,7 +627,6 @@ class LiveEmbodiedCortex:
                     u_s.add_(self.E_u[s0:s1], alpha=lr)
                     v_s.add_(self.E_v[s0:s1], alpha=lr)
 
-            # Fast strided microglia pruning/sprouting (avoids scanning full 1GB U tensor every step)
             sub_u = self.U[:target_m:8]
             sub_mg = self.microglia[:target_m:8]
             sub_cr = self.creb[:target_m:8]
@@ -699,7 +659,6 @@ class LiveEmbodiedCortex:
             self.stats["last_adex_spikes"] = total_spikes
             return self.gwt_latent.clone()
 
-        # Fast path (no CPU-GPU sync): return GPU spike tensor + mean_rate tensor for batched aggregation
         return self.gwt_latent.clone(), adex_spikes_t, self.mod_rate[::256].float().mean()
 
     def _continuous_body_loop(self):
@@ -712,11 +671,9 @@ class LiveEmbodiedCortex:
             need_ckpt = False
             with self.lock:
                 step += 1
-                # Step real 2D Embodied World: sense nearest food & obstacles, choose motor action
                 px, py = self.world_pos
                 best_food = min(self.world_food, key=lambda f: abs(f[0] - px) + abs(f[1] - py)) if self.world_food else (8, 8)
                 dist_food = abs(best_food[0] - px) + abs(best_food[1] - py)
-                # Spiking-modulated motor policy: seek food when hungry/curious, explore with noise
                 dx = 1 if best_food[0] > px else (-1 if best_food[0] < px else 0)
                 dy = 1 if best_food[1] > py else (-1 if best_food[1] < py else 0)
                 if random.random() < 0.22:
@@ -744,7 +701,6 @@ class LiveEmbodiedCortex:
                         self.body["hunger"] = round(max(0.05, self.body["hunger"] - 0.35), 3)
                         self.chem["DA"] = min(0.96, self.chem["DA"] + 0.14)
                         reward = 0.32
-                        # Respawn a fresh food node elsewhere
                         for _ in range(12):
                             fx, fy = random.randrange(self.world_size), random.randrange(self.world_size)
                             if (fx, fy) not in self.world_obstacles and (fx, fy) != (nx, ny):
@@ -787,7 +743,6 @@ class LiveEmbodiedCortex:
                 if len(self.telemetry_history) > 90:
                     self.telemetry_history.pop(0)
 
-                # Hippocampal SWR replay consolidation every 4 idle ticks (~10s)
                 if step % 4 == 0:
                     do_replay = True
                     if self.hopfield_labels:
@@ -854,24 +809,17 @@ class LiveEmbodiedCortex:
                     pass
 
     def _estimate_deliberation_profile(self, text, novelty, deep=False):
-        """
-        Dynamically determine deliberation depth & attractor convergence tightness
-        from the actual content of what was said/asked (no fixed spike cap: max_spikes = 0).
-        """
         low = text.lower()
         words = len(text.split())
         clauses = sum(1 for tok in ("challenge", "problem", "stage", "task", "lemma", "prove", "generaliz", "counterexample", "audit", "conjecture", "theorem", "why", "how", "compare", "analyze", "derive") if tok in low)
         math_density = sum(1 for ch in text if ch in "=^|\\/{}∑∫√≤≥≠") + (2 if any(k in low for k in ("gcd", "mod", "prime", "integer", "sequence", "equation", "integral", "derivative", "diophantine")) else 0)
 
-        # Simple conversational turn (e.g. "hi", "how are you"): 1 fast cycle
         if not deep and words <= 10 and clauses == 0 and math_density == 0:
             return 1, 0.90, 2
-        # Medium analytical / knowledge / coding question
         min_cyc = 2
         conv_thresh = 0.992
         soft_cap = 16
         if deep or clauses >= 2 or math_density >= 4 or words > 40:
-            # Scale dynamically with problem complexity + Hopfield novelty
             min_cyc = min(14, 3 + clauses // 2 + min(4, math_density // 4) + (2 if novelty > 0.5 else 0))
             conv_thresh = min(0.9996, 0.995 + 0.0005 * min(8, clauses + math_density // 5))
             soft_cap = min(64, 16 + clauses * 3 + words // 40)
@@ -888,7 +836,6 @@ class LiveEmbodiedCortex:
                 combined = qvec * 0.72 + cvec * 0.16 + bvec * 0.12
             else:
                 combined = qvec * 0.8 + bvec * 0.2
-            # GPU Modern Hopfield CA3 associative recall (65,536-engram bank, top-5 recall!)
             recalled = self.hopfield_recall(text, top_k=5)
             best_sim = recalled[0][2] if recalled else 0.0
             best_label = recalled[0][0] if recalled else ""
@@ -899,8 +846,7 @@ class LiveEmbodiedCortex:
 
             min_cyc, conv_thresh, soft_cap = self._estimate_deliberation_profile(text, novelty, deep=deep)
             min_spikes = max(0, int(min_spikes or 0))
-            max_spikes = int(self.stats.get("max_spikes", 0))  # 0 = infinite / uncapped
-            # Scale theta burst window & cycle cap for ultra-deep spike budgets (10T / 100T / 1Qd+)
+            max_spikes = int(self.stats.get("max_spikes", 0))
             window_mult = 1.0
             if min_spikes > 1_000_000_000_000:
                 target_cyc = 40 if min_spikes <= 20_000_000_000_000 else (50 if min_spikes <= 200_000_000_000_000 else 64)
@@ -909,7 +855,6 @@ class LiveEmbodiedCortex:
             elif min_spikes > 0:
                 soft_cap = max(soft_cap, min(160, int(min_spikes // 10_000_000_000) + 12))
 
-            # Dynamic attractor-driven 100%-Hot deliberation (ultra-fast GPU recurrence, zero mid-loop sync!)
             t_delib = time.perf_counter()
             adex_acc_t = torch.zeros((), device=self.device, dtype=torch.int64)
             rate_acc_t = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -937,7 +882,6 @@ class LiveEmbodiedCortex:
                 adex_acc_t.add_(sp_t)
                 rate_acc_t.add_(mr_t)
 
-                # Only check convergence / spike budget once we've reached est_min_cyc (avoids mid-loop GPU stalls!)
                 if cyc_done >= est_min_cyc:
                     if prev_att is not None:
                         denom = (attractor.norm() * prev_att.norm()).clamp(min=1e-6)
@@ -953,11 +897,9 @@ class LiveEmbodiedCortex:
                     if cyc_done >= soft_cap:
                         break
                 prev_att = attractor
-                # Recurrent thalamocortical Global-Workspace feedback into next deliberation cycle
                 fb = (attractor / attractor.norm().clamp(min=1e-5)).to(self.dtype)
                 cur_drive = 0.68 * combined + 0.32 * fb
 
-            # Single plasticity consolidation pass on the converged attractor (if not already run)
             if not is_final_est:
                 attractor, sp_t, mr_t = self._step_waves(
                     cur_drive,
@@ -1014,11 +956,6 @@ class LiveEmbodiedCortex:
             }
 
     def apply_outcome_reward(self, domain, success, detail=""):
-        """
-        Close the Neural -> Symbolic feedback loop:
-        Reward (+DA) or penalize (-DA / +NE) the 1.16B spiking HINGF field based on
-        real proof verification or code --selftest outcomes.
-        """
         if not self.ready or torch is None:
             return
         with self.lock:
@@ -1035,7 +972,6 @@ class LiveEmbodiedCortex:
             self._step_waves(qvec, reward=reward, full_coverage=False)
 
     def inject_visual_features(self, brightness, contrast, edge_energy):
-        """Feed real V1/LGN visual statistics from uploaded images directly into Paul's Thalamus."""
         if not self.ready or torch is None:
             return
         with self.lock:

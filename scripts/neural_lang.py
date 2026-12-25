@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""
-neural_lang.py — KSM-CorticalTransformer-20B-V3 (DeepSeek-V3 + Kimi-K2 Inspired, 100% From Scratch).
-
-Frontier Architectural Innovations (Zero External Weights):
-1. Multi-Head Latent Attention (MLA — DeepSeek-V2/V3): compresses KV into low-rank latent space (d_kv=512),
-   slashing KV memory by 8x across the 6,144-token context window.
-2. DeepSeekMoE: 1 Always-Active Shared Cortical Expert + 6 Routed Experts (Top-2) per layer
-   with Auxiliary-Loss-Free Dynamic Expert Load-Balancing Bias (no loss distortion, zero expert collapse).
-3. RMSNorm + SwiGLU Gated FFN + Rotary Position Embeddings (RoPE) for smooth 6,144-token generalization.
-4. Multi-Token Prediction (MTP — DeepSeek-V3): predicts t+1 AND t+2 simultaneously during training
-   for denser overnight gradient signal.
-5. Kronecker-Spectral Macrocolumns (A ⊗ B + U V^T) synthesizing 20.5B+ effective parameters in ~2 GB VRAM.
-6. NativeByteBPE Tokenizer (0% <unk> collapse across Python, C++20, LaTeX, business/marketing & prose).
-"""
 
 import collections
 import json
@@ -25,6 +11,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import ckpt_io
+
 try:
     import torch
     import torch.nn as nn
@@ -34,7 +22,6 @@ except Exception:
 
 
 class NativeByteBPE:
-    """100% from-scratch Byte-Level BPE tokenizer (Tokens 4..259 = raw UTF-8 bytes -> 0% UNK)."""
 
     def __init__(self, max_vocab=32768):
         self.max_vocab = max_vocab
@@ -147,7 +134,6 @@ if torch is not None:
 
 
     def _apply_rope(q, k, cos, sin):
-        # q, k: (B, H, T, Dh); cos, sin: (1, 1, T, Dh//2)
         def rot(x):
             x1 = x[..., : x.shape[-1] // 2]
             x2 = x[..., x.shape[-1] // 2 :]
@@ -156,7 +142,6 @@ if torch is not None:
 
 
     class KronPlasticLinear(nn.Module):
-        """Full-rank Kronecker-Spectral + Low-Rank Synaptic Plasticity: W_eff = (A ⊗ B) + (U @ V)."""
 
         def __init__(self, in_m, in_n, out_m, out_n, rank=16):
             super().__init__()
@@ -181,12 +166,6 @@ if torch is not None:
 
 
     class DeepSeekSharedMoE(nn.Module):
-        """
-        DeepSeekMoE + SwiGLU:
-        - 1 Always-Active Shared Cortical Expert (SwiGLU 4096 -> 8192 -> 4096)
-        - 6 Routed Cortical Experts (Top-2, SwiGLU 4096 -> 12288 -> 4096)
-        - Auxiliary-Loss-Free Load-Balancing Expert Bias (updated dynamically with zero loss distortion).
-        """
 
         def __init__(self, d_model=4096, num_experts=6, top_k=2, rank=12):
             super().__init__()
@@ -194,15 +173,12 @@ if torch is not None:
             self.top_k = top_k
             self.router = nn.Linear(d_model, num_experts, bias=False)
             nn.init.normal_(self.router.weight, std=0.02)
-            # Aux-loss-free load-balancing bias buffer (DeepSeek-V3)
             self.register_buffer("expert_bias", torch.zeros(num_experts))
 
-            # Always-active shared expert (universal syntax/logic backbone)
             self.sh_gate = KronPlasticLinear(64, 64, 64, 128, rank=rank)
             self.sh_up = KronPlasticLinear(64, 64, 64, 128, rank=rank)
             self.sh_down = KronPlasticLinear(64, 128, 64, 64, rank=rank)
 
-            # 6 Routed experts (SwiGLU: gate + up + down)
             self.w_gate = nn.ModuleList([KronPlasticLinear(64, 64, 96, 128, rank=rank) for _ in range(num_experts)])
             self.w_up = nn.ModuleList([KronPlasticLinear(64, 64, 96, 128, rank=rank) for _ in range(num_experts)])
             self.w_down = nn.ModuleList([KronPlasticLinear(96, 128, 64, 64, rank=rank) for _ in range(num_experts)])
@@ -216,10 +192,8 @@ if torch is not None:
         def forward(self, x):
             B, T, D = x.shape
             flat = x.reshape(B * T, D)
-            # 1. Shared expert (always active)
             shared_out = self.sh_down(F.silu(self.sh_gate(flat)) * self.sh_up(flat))
 
-            # 2. Routed experts with aux-loss-free bias
             logits = self.router(flat)
             biased = logits + self.expert_bias.to(logits.dtype)
             _, top_idx = torch.topk(biased, self.top_k, dim=-1)
@@ -239,7 +213,6 @@ if torch is not None:
                         h = F.silu(self.w_gate[e_id](sub)) * self.w_up[e_id](sub)
                         routed_out[mask] = routed_out[mask] + (self.w_down[e_id](h) * gk[mask]).to(routed_out.dtype)
 
-            # Record expert counts for aux-loss-free load-balancing update outside checkpoint recompute
             self._last_counts = counts.detach()
             return (shared_out + routed_out).reshape(B, T, D)
 
@@ -252,10 +225,6 @@ if torch is not None:
 
 
     class MLACorticalBlockV3(nn.Module):
-        """
-        Multi-Head Latent Attention (MLA, d_kv_latent=512 -> 8x KV compression) + RoPE
-        + DeepSeekSharedMoE (SwiGLU + Shared Expert + Aux-Loss-Free Balancing).
-        """
 
         def __init__(self, d_model=4096, nhead=32, d_kv_latent=512, num_experts=6, rank_attn=12, rank_ffn=10):
             super().__init__()
@@ -265,7 +234,6 @@ if torch is not None:
             self.norm1 = RMSNorm(d_model)
             self.norm2 = RMSNorm(d_model)
 
-            # MLA projections: Q full-rank Kron, KV compressed through d_kv_latent=512 bottleneck!
             self.q_proj = KronPlasticLinear(64, 64, 64, 64, rank=rank_attn)
             self.kv_down = nn.Linear(d_model, d_kv_latent, bias=False)
             self.k_up = nn.Linear(d_kv_latent, d_model, bias=False)
@@ -281,7 +249,7 @@ if torch is not None:
             B, T, D = x.shape
             h = self.norm1(x)
             q = self.q_proj(h).view(B, T, self.nhead, self.head_dim).transpose(1, 2)
-            c_kv = self.kv_down(h)  # 8x compressed KV latent!
+            c_kv = self.kv_down(h)
             k = self.k_up(c_kv).view(B, T, self.nhead, self.head_dim).transpose(1, 2)
             v = self.v_up(c_kv).view(B, T, self.nhead, self.head_dim).transpose(1, 2)
             q, k = _apply_rope(q, k, cos, sin)
@@ -293,10 +261,6 @@ if torch is not None:
 
 
 class SelfTrainedLangCortex:
-    """
-    20.5B+ Effective-Parameter Cortical Language Transformer (KSM-20B-V3: MLA + RoPE + DeepSeekMoE + SwiGLU + MTP + ByteBPE).
-    20 layers × (MLA 4096 + 1 Shared + 6 Routed SwiGLU MoE) + Multi-Token Prediction (t+1 & t+2) + 6,144-token RoPE!
-    """
 
     def __init__(self, max_vocab=32768, d_model=4096, nhead=32, num_layers=20, num_experts=6, max_seq=6144):
         self.max_vocab = max_vocab
@@ -316,7 +280,7 @@ class SelfTrainedLangCortex:
         self.effective_params = 0
         self.physical_params = 0
         self.base_lr = 5e-4
-        self.brain_vec_provider = None  # Upgrade #2: callable returning live (256,) HINGF state vector
+        self.brain_vec_provider = None
         self.grpo_steps = 0
         self.grpo_reward_ema = 0.0
         self.streamed_articles = 0
@@ -352,12 +316,10 @@ class SelfTrainedLangCortex:
         ]).to(self.device)
         self.norm_f = RMSNorm(D).to(self.device)
         self.head_down = nn.Linear(D, E, bias=False).to(self.device)
-        # Multi-Token Prediction (MTP) auxiliary head for t+2 prediction (DeepSeek-V3)
         self.mtp_head_down = nn.Linear(D, E, bias=False).to(self.device)
         nn.init.normal_(self.head_down.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.mtp_head_down.weight, mean=0.0, std=0.02)
 
-        # Upgrade #2: Spiking-to-Language Cross-Modal Prefix Projector (512 -> 1024 -> 4 * D)
         self.brain_prefix_proj = nn.Sequential(
             nn.Linear(512, 1024, bias=False),
             nn.SiLU(),
@@ -457,8 +419,11 @@ class SelfTrainedLangCortex:
         if not os.path.exists(path):
             return False
         try:
-            data = torch.load(path, map_location="cpu", weights_only=False)
+            data = ckpt_io.load(path)
+            if data is None:
+                return False
             if data.get("arch") != "ksm_20b_v3_mla_moe_mtp":
+                ckpt_io.preserve(path, f"arch mismatch: {data.get('arch')}")
                 return False
             with self.lock:
                 self.max_vocab = data["max_vocab"]
@@ -486,6 +451,7 @@ class SelfTrainedLangCortex:
             return True
         except Exception as e:
             print(f"KSM-20B-V3-MLA checkpoint load skipped ({e})", flush=True)
+            ckpt_io.preserve(path, f"restore failed: {e}")
             return False
 
     def _collect_curriculum(self, feed_dir, soul_dir):
@@ -540,7 +506,6 @@ class SelfTrainedLangCortex:
         return True
 
     def _stream_wiki_pretrain_sample(self):
-        """Upgrade #1: Stream clean multi-domain Wikipedia articles directly into KSM-20B-V3 pretraining buffer."""
         try:
             url = "https://en.wikipedia.org/api/rest_v1/page/random/summary"
             req = urllib.request.Request(url, headers={"User-Agent": "BioBrain-Pretrainer/3.0"})
@@ -561,7 +526,6 @@ class SelfTrainedLangCortex:
         return None
 
     def _stream_public_qa_sample(self):
-        """Stream real public dataset Q&As (SQuAD, SciQ, BoolQ, ARC, GSM8K) from Drive into KSM-20B-V3."""
         paths = [
             "/content/drive/MyDrive/BioBrain_Checkpoints/public_qa_corpus.jsonl",
             "/content/hai/checkpoints/public_qa_corpus.jsonl",
@@ -575,7 +539,7 @@ class SelfTrainedLangCortex:
                 return
             with open(fp, "rb") as f:
                 f.seek(random.randint(0, max(0, sz - 4096)))
-                f.readline()  # discard partial line
+                f.readline()
                 lines = [f.readline().decode("utf-8", "replace").strip() for _ in range(4)]
             added = []
             for ln in lines:
@@ -597,7 +561,6 @@ class SelfTrainedLangCortex:
             pass
 
     def ingest_vault_text(self, label, text):
-        """Upgrade #4: Ingest firm Knowledge Vault chunks into KSM-20B-V3 continual pretraining buffer."""
         if not text:
             return 0
         added = 0
@@ -613,11 +576,6 @@ class SelfTrainedLangCortex:
         return added
 
     def grpo_step(self, prompt, verifier_fn, group_size=4, max_tokens=24, brain_vec=None, reward_callback=None):
-        """
-        Upgrade #3: Native DeepSeek-R1 style GRPO (Group Relative Policy Optimization) self-play step.
-        Samples G candidate continuations from KSM-20B-V3, scores each with a deterministic verifier,
-        computes group-relative advantages A_i = (r_i - mean) / (std + 1e-4), and updates KSM-20B-V3 + HINGF DA.
-        """
         if not self.ready or torch is None:
             return {"ok": False, "reason": "not ready"}
         amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
@@ -629,7 +587,6 @@ class SelfTrainedLangCortex:
         if len(prompt_ids) < 2:
             return {"ok": False, "reason": "short prompt"}
 
-        # 1. Sample G candidate completions
         with self.lock:
             self.all_modules.eval()
             with torch.no_grad():
@@ -654,7 +611,6 @@ class SelfTrainedLangCortex:
                     candidates.append(txt)
                     cand_ids.append(ids)
 
-        # 2. Grade each candidate with deterministic verifier
         for txt in candidates:
             try:
                 r = float(verifier_fn(prompt, txt))
@@ -666,11 +622,9 @@ class SelfTrainedLangCortex:
         var_r = sum((r - mean_r) ** 2 for r in rewards) / max(1, len(rewards))
         std_r = math.sqrt(var_r) + 1e-4
         advs = [(r - mean_r) / std_r for r in rewards]
-        # If all rewards identical, still apply small shaped push toward valid non-empty formatting
         if var_r < 1e-8:
             advs = [0.25 if mean_r > 0.5 else -0.15 for _ in rewards]
 
-        # 3. Policy gradient update with group-relative advantages
         with self.lock:
             self.all_modules.train()
             self._update_lr()
@@ -736,16 +690,13 @@ class SelfTrainedLangCortex:
                 tick += 1
                 try:
                     if self.ready and self.corpus_lines:
-                        # Upgrade #1: Stream fresh multi-domain Wikipedia articles + Public QA corpus (SQuAD/SciQ/BoolQ/ARC/GSM8K)
                         if tick % 6 == 0:
                             self._stream_wiki_pretrain_sample()
                         if tick % 10 == 0:
                             self._stream_public_qa_sample()
-                        # Continual curriculum pretraining (2 micro-batches per cycle)
                         self.replay_step(batch_size=4)
                         if not getattr(self, "_pause_bg", False):
                             self.replay_step(batch_size=4)
-                        # Upgrade #3: Periodic verifiable GRPO math self-play step every 25 ticks
                         if tick % 25 == 0 and not getattr(self, "_pause_bg", False):
                             a, b = random.randint(3, 45), random.randint(3, 45)
                             ans_s = str(a + b)
@@ -781,7 +732,6 @@ class SelfTrainedLangCortex:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits1, logits2 = self._forward(inp, return_mtp=True)
                     loss1 = F.cross_entropy(logits1.float().reshape(-1, self.max_vocab), tgt1.reshape(-1), ignore_index=0)
-                    # Multi-Token Prediction (t+2) auxiliary loss (DeepSeek-V3)
                     if mlen >= 4:
                         loss2 = F.cross_entropy(logits2[:, :-1, :].float().reshape(-1, self.max_vocab), t[:, 2:].reshape(-1), ignore_index=0)
                         loss = loss1 + 0.30 * loss2

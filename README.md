@@ -37,10 +37,19 @@ pip install -r requirements.txt
 ```bash
 python3 scripts/colab_chat_server.py
 ```
-Then open `http://localhost:5050` in your browser.
+Then open `http://localhost:5050` in your browser. The page lives in `web/chat.html`, `web/chat.css` and `web/chat.js`.
+
+### Tests
+```bash
+python -m unittest discover -s scripts/tests
+node --test web/tests/chat.test.js
+```
 
 ### Optional Environment Variables
-- `BIOBRAIN_CKPT_DIR`: Directory for saving/loading checkpoints (default: `/content/drive/MyDrive/BioBrain_Checkpoints` if mounted, else `./checkpoints`).
+- `BIO_CKPT_DIR`: Directory for saving/loading checkpoints (default: `/content/drive/MyDrive/BioBrain_Checkpoints` if mounted, else `./checkpoints`).
+- `BIO_HOST`: Address the chat server listens on (default `127.0.0.1`). Any other address requires `BIO_ACCESS_TOKEN`.
+- `BIO_ACCESS_TOKEN`: When set, every request needs the key (`?key=` once, then a cookie; or an `X-Bio-Key` header). `scripts/colab_serve.sh` generates one and prints the tunnel URL with it.
+- `BIO_TRUST_CHECKPOINTS=1`: Allow loading checkpoints that contain arbitrary pickled objects. Off by default; a checkpoint that fails the safe load is renamed to `*.unloaded-<time>` instead of being overwritten.
 - `VISUAL_PRIORITY_MODE=1`: Pauses background `KSM-20B` text pretraining so `VisualFlowCortex V3` gets full GPU priority during visual training.
 
 ---

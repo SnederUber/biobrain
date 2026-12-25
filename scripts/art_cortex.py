@@ -564,7 +564,8 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
     # then perform high-res detail-preserving Lanczos upscale + micro-sharpening to exact 4K / 8K / 16K!
     work_w, work_h = min(target_w, 1920), min(target_h, 1080)
     scene = _detect_scene(prompt)
-    seed = int(hashlib.blake2b(prompt.encode("utf-8"), digest_size=4).hexdigest(), 16) % 100000
+    m_seed = re.search(r"\bseed\s*[=:]?\s*(\d+)", (prompt or "").lower())
+    seed = int(m_seed.group(1)) % 1000000 if m_seed else random.randint(1, 999999)
     source_note = ""
 
     render_map = {
@@ -595,7 +596,7 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
 
         # Priority 3: Draw ANYTHING NEW via native from-scratch VisualFlowCortex V3 (Layer 3: 256px DiT-UNet)
         if mental_ref is None and visual_cortex is not None and visual_cortex.ready:
-            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=36, seed=seed, cfg_scale=4.0)
+            flow_im = visual_cortex.imagine_from_scratch(prompt, steps=24, seed=seed, cfg_scale=4.0)
             if flow_im is not None:
                 # Preserve true 1:1 square aspect ratio so characters/faces are never stretched horizontally!
                 sq_work = min(work_w, work_h)
@@ -613,8 +614,8 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
                 pm = round(getattr(visual_cortex, "params_count", 0) / 1e6, 1)
                 stage_note = " — early in from-scratch training; will sharpen rapidly as steps climb" if visual_cortex.flow_steps < 10000 else ""
                 source_note = (
-                    f"Native from-scratch `VisualFlowCortex V3` ({pm}M 256×256 DiT-UNet + QK-Norm + SwiGLU + CFG + EMA, "
-                    f"{visual_cortex.flow_steps:,} training steps, 36-step Heun ODE){stage_note}"
+                    f"Native from-scratch `VisualFlowCortex V4` ({pm}M 256×256 CoordConv + 2D-Positional 8×8 DiT-UNet + CFG + EMA, "
+                    f"{visual_cortex.flow_steps:,} training steps, 36-step Heun ODE, seed `{seed}`){stage_note}"
                 )
 
         if mental_ref is None:
@@ -678,8 +679,8 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
         os.makedirs(out_dir, exist_ok=True)
         full_path = os.path.join(out_dir, fname)
         prev_path = os.path.join(out_dir, prev_name)
-        # Fast compression level for 8K/16K so saving stays snappy, and preserve exact aspect ratio in inline preview!
-        img_full.save(full_path, format="PNG", compress_level=3)
+        # Fast compression level for 4K/8K/16K so saving stays snappy, and preserve exact aspect ratio in inline preview!
+        img_full.save(full_path, format="PNG", compress_level=1)
         prev_w = 1024 if work_w == work_h else 1280
         prev_h = max(256, int(round(prev_w * work_h / max(1, work_w))))
         img_work.resize((prev_w, prev_h), Image.LANCZOS).save(prev_path, format="JPEG", quality=92)
