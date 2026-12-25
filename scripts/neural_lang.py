@@ -677,27 +677,44 @@ class SelfTrainedLangCortex:
         if self._bg_started or torch is None:
             return
         self._bg_started = True
-        self._pause_bg = os.environ.get("VISUAL_PRIORITY_MODE", "1") == "1"
+        self._pause_bg = os.environ.get("VISUAL_PRIORITY_MODE", "0") == "1"
         if self._pause_bg:
-            print("KSM-20B background text pretraining PAUSED (Visual Priority Mode active for full L4 GPU speed)", flush=True)
+            print("KSM-20B background text pretraining PAUSED (Visual Priority Mode active)", flush=True)
+        else:
+            print("KSM-20B Dual-Cortex Mode ACTIVE: training Broad Knowledge (Wikipedia + 153k HF Q&As) + Automation alongside VisualFlowCortex V5", flush=True)
+
+        _AUTO_CURRICULUM = [
+            "Automation Pattern — Webhook & Uptime Monitor: Poll HTTP endpoints asynchronously with exponential backoff, check status codes and JSON schemas, and dispatch structured Slack/Discord webhook alerts on SLA breach.",
+            "Automation Pattern — Cron & Task Pipeline: Schedule idempotent batch ETL jobs using atomic temp-file writes (os.replace), structured JSONL audit logs, retry queues, and dead-letter error capture.",
+            "Automation Pattern — API & Rate-Limit Client: Implement token-bucket throttling, connection pooling, timeout budgets, and automatic pagination to reliably sync CRM, Stripe, and analytics APIs.",
+            "Automation Pattern — File & Data Ops: Watch directories for incoming CSV, PDF, or JSON documents, validate schemas, deduplicate records by content hash, and export clean summary reports.",
+            "Automation Pattern — Autonomous Self-Repair: Run code in an isolated subprocess sandbox, parse tracebacks and assertion failures, generate minimal targeted patches, and re-verify until tests pass.",
+            "Automation Pattern — Business & Marketing Ops: Compute CAC, LTV, ROAS, net revenue retention, and cash runway automatically from revenue exports, then draft prioritized growth experiments.",
+            "Broad Knowledge — Systems & Reasoning: Break complex user goals into clear intent, constraints, verifiable steps, and measurable outputs; distinguish proven facts from estimates.",
+        ]
 
         def _loop():
             tick = 0
             while True:
-                time.sleep(1.1)
+                # Balanced 3.0s cadence so VisualFlowCortex V5 keeps high L4 throughput with zero OOM!
+                time.sleep(3.0)
                 if getattr(self, "_pause_bg", False):
                     continue
                 tick += 1
                 try:
                     if self.ready and self.corpus_lines:
-                        if tick % 6 == 0:
+                        if tick % 4 == 0:
                             self._stream_wiki_pretrain_sample()
-                        if tick % 10 == 0:
+                        if tick % 6 == 0:
                             self._stream_public_qa_sample()
-                        self.replay_step(batch_size=4)
-                        if not getattr(self, "_pause_bg", False):
-                            self.replay_step(batch_size=4)
-                        if tick % 25 == 0 and not getattr(self, "_pause_bg", False):
+                        if tick % 5 == 0:
+                            doc = random.choice(_AUTO_CURRICULUM)
+                            with self.lock:
+                                self.corpus_lines.append(doc)
+                                if len(self.corpus_lines) > 16000:
+                                    self.corpus_lines.pop(0)
+                        self.replay_step(batch_size=2)
+                        if tick % 30 == 0 and not getattr(self, "_pause_bg", False):
                             a, b = random.randint(3, 45), random.randint(3, 45)
                             ans_s = str(a + b)
                             self.grpo_step(

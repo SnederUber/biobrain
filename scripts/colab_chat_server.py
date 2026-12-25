@@ -13,6 +13,10 @@ from flask import Flask, Response, abort, jsonify, request, send_file, send_from
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import web_guard
+try:
+    from intent_cortex import classify_intent as classify_prompt_intent
+except Exception:
+    classify_prompt_intent = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("BIOBRAIN_BIN", os.path.join(ROOT, "build", "biobrain"))
@@ -682,6 +686,18 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
             or (_not_text_gen and any(low_t.startswith(p) for p in ("generate a ", "generate an ", "generate me ", "make me a ", "make me an ")) and len(low_t.split()) <= 14)
         )
     )
+    # Native Prefrontal Intent Recognition: understands natural/indirect phrasing automatically!
+    intent_pred = classify_prompt_intent(text) if classify_prompt_intent is not None else None
+    if mode == "auto" and intent_pred and intent_pred["score"] >= 0.32 and intent_pred["margin"] >= 0.04:
+        pi = intent_pred["intent"]
+        if pi == "art_generation" and draw_art_image is not None and _not_text_gen and not is_fast_greeting:
+            is_art_request = True
+        elif pi == "code_automation" and synthesize_tool is not None and not is_art_request:
+            is_code_challenge = True
+        elif pi == "math_proof" and not is_art_request and not is_code_challenge:
+            is_sym_query = True
+        elif pi == "knowledge_reasoning" and not (is_art_request or is_code_challenge or is_sym_query or is_fast_greeting or _is_personal_q):
+            wants_gen_reason_fast = True
     reply = {}
     rtext, intent, confidence, feeling = "", "chat", 0.85, "contentment"
     if not (is_fast_greeting or is_art_request or is_sym_query or is_code_challenge or wants_gen_reason_fast):

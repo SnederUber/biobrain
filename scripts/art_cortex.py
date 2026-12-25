@@ -700,6 +700,7 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     title_prefix = "Hand-Painted Visual Cortex Render" if n_strokes > 0 else "Brain Image Generation"
+    synth_verb = "synthesized natively" if ("Tiled Native Neural Synthesis" in source_note) else ("painted" if n_strokes > 0 else "imagined")
     stroke_line = (
         f"- **Motor-Cortex Painting:** `{n_strokes:,}` physical edge-tangent brushstrokes across 4 passes (V1 visual residual `{err0}` → `{err1}`)\n"
         if n_strokes > 0
@@ -710,7 +711,7 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
         f"![{prompt[:80]}](/api/download/{prev_rel})\n\n"
         f"- **Mental Source:** {source_note}\n"
         f"{stroke_line}"
-        f"- **Master Resolution:** **`{target_w}×{target_h}` ({res_lbl})** PNG (`{size_mb:.2f} MB`, imagined & upscaled in `{dt_ms:.0f} ms` on `{dev}`)\n"
+        f"- **Master Resolution:** **`{target_w}×{target_h}` ({res_lbl})** PNG (`{size_mb:.2f} MB`, {synth_verb} in `{dt_ms:.0f} ms` on `{dev}`)\n"
         f"- **Thalamic V1/LGN Self-Perception:** brightness `{brightness:.2f}`, contrast `{contrast:.2f}`, edge energy `{edge_energy:.3f}`\n"
         f"- **Full-Resolution Master Download:** [Download {res_lbl} PNG ({target_w}×{target_h}, {size_mb:.2f} MB)](/api/download/{rel_path}?dl=1)"
     )
