@@ -71,10 +71,9 @@ Explicitly storing 100B neurons and 580T multi-state synapses in FP16 would requ
 
 ---
 
-## Notes on Weights, Data & Funding
+## Notes on Weights & Data
 - This repository contains **source code only** — personal memory states (`soul/`), private checkpoints, and training image datasets are intentionally excluded.
 - When first launched, BioBrain initializes cleanly and trains its language, spiking, and visual cortices continuously from scratch.
-- **Support GPU Compute:** BioBrain is an independent open-source research project. If you'd like to help fund GPU/TPU training hours for open Apache-2.0 checkpoints, you can sponsor the project via the **Sponsor** button above (`.github/FUNDING.yml`).
 
 ## License
 Licensed under the [Apache License 2.0](LICENSE).
