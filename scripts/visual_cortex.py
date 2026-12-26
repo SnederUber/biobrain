@@ -925,7 +925,7 @@ class VisualLearningCortex:
                 self._backward(loss, self.scaler)
                 self._optim_step(self.opt, self.model, self.scaler)
                 self.opt.zero_grad(set_to_none=True)
-                self._update_ema(decay=0.997)
+                self._update_ema(decay=0.992)
                 lv = float(loss.item())
                 self.flow_loss_ema = lv if self.flow_steps == 0 else (0.96 * self.flow_loss_ema + 0.04 * lv)
                 self.flow_steps += 1
@@ -962,7 +962,7 @@ class VisualLearningCortex:
     def _seed_hf_base_datasets(self):
         """Phase 1 Curriculum: Load fast NVMe cache or stream clean captioned HuggingFace base datasets into RAM."""
         os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-        cache_path = "/content/hai/hf_base_cache.pt"
+        cache_path = "/content/hai/hf_base_cache_v2.pt"
         if os.path.isfile(cache_path):
             try:
                 cached = torch.load(cache_path, map_location="cpu", weights_only=False)
@@ -980,15 +980,16 @@ class VisualLearningCortex:
             self._log_err("hf_import", e)
             return
 
-        # Load fast Parquet captioned datasets FIRST (~5,850 clean captioned images of real people,
-        # real objects, detailed backgrounds, and anime/characters in ~30 seconds!),
-        # then stream solo anime faces from huggan/anime-faces in the background!
+        # Clean, non-overlapping captioned datasets (~8,850 images):
+        # - puruchinera/anime-faces-256: vibrant 256px solo anime girl portraits
+        # - jxie/flickr8k: real people, dogs, cities, beaches, rich natural backgrounds
+        # - naruto/pokemon/cartoon: distinct tags so Naruto headbands never hijack "anime girl"!
         sources = [
+            ("puruchinera/anime-faces-256", "image", None, "solo anime girl cute colorful portrait face illustration", 3000),
             ("jxie/flickr8k", "image", "caption_0", "photo realistic photograph", 3000),
-            ("lambdalabs/naruto-blip-captions", "image", "text", "solo anime girl boy character illustration", 1221),
-            ("reach-vb/pokemon-blip-captions", "image", "text", "pokemon cartoon creature illustration", 833),
-            ("Norod78/cartoon-blip-captions", "image", "text", "cartoon character illustration", 800),
-            ("huggan/anime-faces", "image", None, "solo anime girl character portrait face illustration", 1200),
+            ("lambdalabs/naruto-blip-captions", "image", "text", "naruto ninja shinobi action character", 1221),
+            ("reach-vb/pokemon-blip-captions", "image", "text", "pokemon creature illustration", 833),
+            ("Norod78/cartoon-blip-captions", "image", "text", "cartoon drawing", 800),
         ]
         total_added = 0
         for si, (repo, img_col, txt_col, prefix, limit) in enumerate(sources):
@@ -1027,7 +1028,7 @@ class VisualLearningCortex:
                         self.seen_tokens.update(tok_buf)
                 print(f"VisualLearningCortex V5 loaded {cnt:,} clean captioned base images from {repo}", flush=True)
                 # Save NVMe cache right after the 4 fast Parquet datasets finish so restarts take <1s!
-                if si == 3 and total_added >= 1000 and os.path.isdir("/content/hai"):
+                if si == 4 and total_added >= 1000 and os.path.isdir("/content/hai"):
                     try:
                         with self._data_lock:
                             snap_items = list(self.hf_base_bank)
@@ -1184,12 +1185,12 @@ class VisualLearningCortex:
                 x64 = x.clamp(-1.0, 1.0)
                 x_low = F.interpolate(x64, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False).clamp(-1.0, 1.0)
 
-                # --- Stage 2: 64x64 -> 256x256 Full-Image Conditional SR Refiner (clean low-noise SDEdit from t=0.22!) ---
+                # --- Stage 2: 64x64 -> 256x256 Full-Image Conditional SR Refiner (sharp SDEdit from t=0.45 once well-converged!) ---
                 if self.sr_steps >= 400 and self.sr_loss_ema < 0.22 and sr_steps > 0:
                     sr = self.sr_ema
                     sr.eval()
-                    t_start = 0.22
-                    n_sr = max(14, int(sr_steps))
+                    t_start = 0.45 if self.sr_steps >= 2000 else 0.25
+                    n_sr = max(20, int(sr_steps))
                     xs = (1.0 - t_start) * x_low + t_start * torch.randn((1, 3, self.img_size, self.img_size), generator=gen, device=self.device)
                     dts = t_start / float(n_sr)
                     for s in range(n_sr):
