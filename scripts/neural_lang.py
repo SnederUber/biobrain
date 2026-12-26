@@ -435,22 +435,20 @@ class SelfTrainedLangCortex:
                 self.num_layers = data["num_layers"]
                 self.num_experts = data["num_experts"]
                 self.max_seq = max(6144, int(data.get("max_seq", 6144)))
-                self.bpe.load_state_dict(data["bpe"])
-                self.train_steps = data.get("train_steps", 0)
-                self.loss_ema = data.get("loss_ema", 0.0)
-                self.corpus_lines = list(data.get("corpus_tail", []))
-                self._build_model()
-                clean_state = {}
                 n_total_t, n_bad_t = 0, 0
                 for k, v in data["state"].items():
                     if torch.is_floating_point(v):
                         n_total_t += 1
                         if not torch.isfinite(v).all():
                             n_bad_t += 1
-                            continue
-                    clean_state[k] = v
                 if n_total_t > 0 and (n_bad_t / float(n_total_t)) > 0.10:
                     raise ValueError(f"checkpoint poisoned ({n_bad_t}/{n_total_t} non-finite tensors); resetting clean")
+                self.bpe.load_state_dict(data["bpe"])
+                self.train_steps = data.get("train_steps", 0)
+                self.loss_ema = data.get("loss_ema", 0.0)
+                self.corpus_lines = list(data.get("corpus_tail", []))
+                self._build_model()
+                clean_state = {k: v for k, v in data["state"].items() if not (torch.is_floating_point(v) and not torch.isfinite(v).all())}
                 self.all_modules.load_state_dict(clean_state, strict=False)
                 if not math.isfinite(self.loss_ema):
                     self.loss_ema = 5.0
@@ -459,6 +457,9 @@ class SelfTrainedLangCortex:
             print(f"Restored KSM-20B-V3-MLA ({self.effective_params/1e9:.2f}B eff, ctx={self.max_seq}, steps={self.train_steps}, loss={self.loss_ema:.3f})", flush=True)
             return True
         except Exception as e:
+            self.train_steps = 0
+            self.loss_ema = 0.0
+            self.corpus_lines = []
             print(f"KSM-20B-V3-MLA checkpoint load skipped ({e})", flush=True)
             ckpt_io.preserve(path, f"restore failed: {e}")
             return False
