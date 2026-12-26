@@ -723,8 +723,8 @@ class VisualLearningCortex:
         tgx, tgy = _sobel_edges(tv)
         l_edge_hi = 0.5 * (F.mse_loss(pgx, tgx) + F.mse_loss(pgy, tgy))
         if sharp:
-            return 0.55 * l_mse + 0.30 * l_l1 + 0.15 * l_edge_hi
-        return 0.78 * l_mse + 0.14 * l_l1 + 0.08 * l_edge_hi
+            return 0.85 * l_mse + 0.15 * l_edge_hi
+        return 0.88 * l_mse + 0.04 * l_l1 + 0.08 * l_edge_hi
 
     def _optim_step(self, opt, model, scaler):
         if scaler is not None:
@@ -1161,10 +1161,13 @@ class VisualLearningCortex:
                     with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                         v_uncond, v_cond = net(x_b, t_b, c_both).float().chunk(2, dim=0)
                     v_cfg = v_uncond + eff_cfg * (v_cond - v_uncond)
-                    # CFG Rescaling (Lin et al., phi=0.7): prevents high CFG from posterizing into flat black/white blocks!
-                    std_c = v_cond.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
-                    std_g = v_cfg.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
-                    return 0.7 * (v_cfg * (std_c / std_g)) + 0.3 * v_cfg
+                    # True Lin et al. CFG Rescaling in x0-space (preserves rich vibrant color saturation!)
+                    x0_c = x_cur - t_val * v_cond
+                    x0_g = x_cur - t_val * v_cfg
+                    std_c = x0_c.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+                    std_g = x0_g.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+                    x0_r = 0.55 * (x0_g * (std_c / std_g)) + 0.45 * x0_g
+                    return (x_cur - x0_r) / max(1e-3, t_val)
 
                 dt = 1.0 / float(steps)
                 for s in range(steps):
