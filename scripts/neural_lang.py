@@ -782,15 +782,15 @@ class SelfTrainedLangCortex:
         encoded = [e for e in encoded if len(e) >= 6]
         if not encoded:
             return
-        amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
-        use_amp = self.device.type == "cuda"
+        amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
+        use_amp = bool(self.device.type == "cuda" and self.use_bf16)
         self.all_modules.train()
         for _ in range(epochs):
             random.shuffle(encoded)
             for i in range(0, len(encoded), batch_size):
                 chunk = encoded[i : i + batch_size]
                 mlen = min(self.max_seq, max(len(x) for x in chunk))
-                pad = [x[:mlen] + [0] * max(0, mlen - len(x)) for x in chunk]
+                pad = [[min(self.max_vocab - 1, max(0, int(tok))) for tok in x[:mlen]] + [0] * max(0, mlen - len(x)) for x in chunk]
                 t = torch.tensor(pad, dtype=torch.long, device=self.device)
                 inp, tgt1 = t[:, :-1], t[:, 1:]
                 self._update_lr()
@@ -803,6 +803,9 @@ class SelfTrainedLangCortex:
                         loss = loss1 + 0.30 * loss2
                     else:
                         loss = loss1
+                if not torch.isfinite(loss):
+                    self.opt.zero_grad(set_to_none=True)
+                    continue
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.params, 1.0)
                 self.opt.step()
@@ -835,26 +838,35 @@ class SelfTrainedLangCortex:
     def generate_thought(self, seed_text, max_tokens=48, temp=0.75, top_p=0.90, rep_penalty=1.15):
         if not self.ready or torch is None:
             return ""
-        amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float16
-        use_amp = self.device.type == "cuda"
+        amp_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
+        use_amp = bool(self.device.type == "cuda" and self.use_bf16)
         with self.lock:
             self.all_modules.eval()
-            ids = self._encode(seed_text, max_len=256)[:-1]
+            ids = [min(self.max_vocab - 1, max(0, int(tok))) for tok in self._encode(seed_text, max_len=256)[:-1]]
+            if not ids:
+                ids = [2]
             gen_ids = []
             for _ in range(max_tokens):
                 x = torch.tensor([ids[-(self.max_seq - 1) :]], dtype=torch.long, device=self.device)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     logits = self._forward(x, return_mtp=False)[:, -1, :].float()
+                logits = torch.nan_to_num(logits, nan=0.0, posinf=20.0, neginf=-20.0)
                 for prev_id in set(ids[-32:]):
-                    if prev_id > 3:
-                        logits[0, prev_id] /= rep_penalty
+                    if 3 < prev_id < self.max_vocab:
+                        if logits[0, prev_id] > 0:
+                            logits[0, prev_id] /= rep_penalty
+                        else:
+                            logits[0, prev_id] *= rep_penalty
                 logits[:, 0:3] = -1e9
                 logits = logits / max(0.2, temp)
                 sorted_logits, sorted_idx = torch.sort(logits[0], descending=True)
-                probs = F.softmax(sorted_logits, dim=-1)
+                probs = F.softmax(sorted_logits, dim=-1).clamp(min=1e-8)
+                probs = probs / probs.sum().clamp(min=1e-8)
                 cum_probs = torch.cumsum(probs, dim=-1)
                 cutoff = max(1, min(64, int((cum_probs <= top_p).sum().item()) + 1))
-                pick_rel = torch.multinomial(probs[:cutoff] / probs[:cutoff].sum(), 1).item()
+                p_cut = probs[:cutoff]
+                p_cut = p_cut / p_cut.sum().clamp(min=1e-8)
+                pick_rel = torch.multinomial(p_cut, 1).item()
                 pick = int(sorted_idx[pick_rel].item())
                 if pick == 3:
                     break
