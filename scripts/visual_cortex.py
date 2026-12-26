@@ -1034,9 +1034,9 @@ class VisualLearningCortex:
                     p.requires_grad_(True)
 
     def _seed_hf_base_datasets(self):
-        """Phase 1 Curriculum: Load fast NVMe cache or stream clean captioned HuggingFace base datasets into RAM."""
+        """Phase 1 Curriculum: Load fast NVMe cache or stream high-aesthetic modern HuggingFace datasets into RAM."""
         os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-        cache_path = "/content/hai/hf_base_cache_v2.pt"
+        cache_path = "/content/hai/hf_base_cache_v3.pt"
         if os.path.isfile(cache_path):
             try:
                 cached = torch.load(cache_path, map_location="cpu", weights_only=False)
@@ -1044,7 +1044,7 @@ class VisualLearningCortex:
                     with self._data_lock:
                         self.hf_base_bank.extend(cached["items"])
                         self.seen_tokens.update(cached.get("tokens", []))
-                    print(f"VisualLearningCortex V5 restored {len(cached['items']):,} HF base images from NVMe cache in <1s!", flush=True)
+                    print(f"VisualLearningCortex V5 restored {len(cached['items']):,} modern HQ base images from NVMe cache in <1s!", flush=True)
                     return
             except Exception as e:
                 self._log_err("hf_cache_load", e)
@@ -1054,19 +1054,19 @@ class VisualLearningCortex:
             self._log_err("hf_import", e)
             return
 
-        # Clean, non-overlapping captioned datasets (~8,850 images):
-        # - puruchinera/anime-faces-256: vibrant 256px solo anime girl portraits
-        # - jxie/flickr8k: real people, dogs, cities, beaches, rich natural backgrounds
-        # - naruto/pokemon/cartoon: distinct tags so Naruto headbands never hijack "anime girl"!
+        # High-aesthetic modern 512px-1024px captioned datasets (14,000 images):
+        # - alfredplpl/anime-with-caption-cc0 (1024px CC0): modern full-body cel-shaded anime + detailed backgrounds
+        # - none-yet/anime-captions (512px): modern vibrant anime characters & scenes with rich descriptions
+        # - brivangl/midjourney-v6-llava (1024px): cinematic high-aesthetic people, objects, lighting & backgrounds
+        # - jxie/flickr8k: real camera photographs (dogs, people, beaches, streets)
         sources = [
-            ("puruchinera/anime-faces-256", "image", None, "solo anime girl cute colorful portrait face illustration", 3000),
-            ("jxie/flickr8k", "image", "caption_0", "photo realistic photograph", 3000),
-            ("lambdalabs/naruto-blip-captions", "image", "text", "naruto ninja shinobi action character", 1221),
-            ("reach-vb/pokemon-blip-captions", "image", "text", "pokemon creature illustration", 833),
-            ("Norod78/cartoon-blip-captions", "image", "text", "cartoon drawing", 800),
+            ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl modern cel shaded full body illustration detailed background", 5000),
+            ("none-yet/anime-captions", "image", ("text",), "anime character vibrant detailed art illustration", 4000),
+            ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic high aesthetic detailed scene", 3000),
+            ("jxie/flickr8k", "image", ("caption_0",), "photo realistic photograph", 2000),
         ]
         total_added = 0
-        for si, (repo, img_col, txt_col, prefix, limit) in enumerate(sources):
+        for si, (repo, img_col, txt_cols, prefix, limit) in enumerate(sources):
             try:
                 ds = load_dataset(repo, split="train", streaming=True, token=False)
                 cnt = 0
@@ -1083,7 +1083,12 @@ class VisualLearningCortex:
                     im64 = im256.resize((self.base_size, self.base_size), Image.BICUBIC)
                     u256 = _to_u8_chw(im256)
                     u64 = _to_u8_chw(im64)
-                    raw_txt = (row.get(txt_col) or "").strip() if txt_col else ""
+                    parts = []
+                    for tc in (txt_cols or ()):
+                        val = (row.get(tc) or "").strip()
+                        if val:
+                            parts.append(val[:180])
+                    raw_txt = " ".join(parts)
                     cap = f"{prefix} {raw_txt} {_v1_auto_caption(u64)}".strip()
                     c_vec = _encode_visual_text(cap, 512, device="cpu")
                     batch_buf.append((u64, u256, c_vec))
@@ -1100,9 +1105,9 @@ class VisualLearningCortex:
                     with self._data_lock:
                         self.hf_base_bank.extend(batch_buf)
                         self.seen_tokens.update(tok_buf)
-                print(f"VisualLearningCortex V5 loaded {cnt:,} clean captioned base images from {repo}", flush=True)
-                # Save NVMe cache right after the 4 fast Parquet datasets finish so restarts take <1s!
-                if si == 4 and total_added >= 1000 and os.path.isdir("/content/hai"):
+                print(f"VisualLearningCortex V5 loaded {cnt:,} modern HQ captioned images from {repo}", flush=True)
+                # Save NVMe cache once all high-res datasets finish so future restarts take <1s!
+                if si == len(sources) - 1 and total_added >= 1000 and os.path.isdir("/content/hai"):
                     try:
                         with self._data_lock:
                             snap_items = list(self.hf_base_bank)
