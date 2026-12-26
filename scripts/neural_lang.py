@@ -678,10 +678,52 @@ class SelfTrainedLangCortex:
             return
         self._bg_started = True
         self._pause_bg = os.environ.get("VISUAL_PRIORITY_MODE", "0") == "1"
+        self.python_corpus = getattr(self, "python_corpus", [])
+        self.python_code_samples = getattr(self, "python_code_samples", 0)
+        self.python_train_steps = getattr(self, "python_train_steps", 0)
         if self._pause_bg:
             print("KSM-20B background text pretraining PAUSED (Visual Priority Mode active)", flush=True)
         else:
-            print("KSM-20B Dual-Cortex Mode ACTIVE: training Broad Knowledge (Wikipedia + 153k HF Q&As) + Automation alongside VisualFlowCortex V5", flush=True)
+            print("KSM-20B Dual-Cortex Mode ACTIVE: training Python Code (HF Alpaca/Code) + Broad Knowledge (Wikipedia + 153k HF Q&As) alongside VisualFlowCortex V5", flush=True)
+
+        def _seed_hf_python():
+            os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+            try:
+                from datasets import load_dataset
+            except Exception:
+                return
+            sources = [
+                ("iamtarun/python_code_instructions_18k_alpaca", "instruction", "output", 6000),
+                ("flytech/python-codes-25k", "instruction", "output", 6000),
+            ]
+            for repo, q_col, a_col, lim in sources:
+                try:
+                    ds = load_dataset(repo, split="train", streaming=True, token=False)
+                    cnt = 0
+                    for row in ds:
+                        if cnt >= lim:
+                            break
+                        q = (row.get(q_col) or "").strip()
+                        a = (row.get(a_col) or "").strip()
+                        if not q or not a or len(a) < 20:
+                            continue
+                        if "```" not in a:
+                            doc = f"Task: {q[:300]}\n```python\n{a[:1200]}\n```"
+                        else:
+                            doc = f"Task: {q[:300]}\n{a[:1200]}"
+                        with self.lock:
+                            self.python_corpus.append(doc)
+                            if len(self.python_corpus) > 12000:
+                                self.python_corpus.pop(0)
+                            self.python_code_samples += 1
+                        cnt += 1
+                        if cnt % 64 == 0:
+                            time.sleep(0.02)
+                    print(f"KSM-20B-V3 loaded {cnt:,} real Python code-instruction pairs from {repo}", flush=True)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_seed_hf_python, daemon=True).start()
 
         _AUTO_CURRICULUM = [
             "Automation Pattern — Webhook & Uptime Monitor: Poll HTTP endpoints asynchronously with exponential backoff, check status codes and JSON schemas, and dispatch structured Slack/Discord webhook alerts on SLA breach.",
@@ -695,9 +737,9 @@ class SelfTrainedLangCortex:
 
         def _loop():
             tick = 0
+            cadence = 1.0 if (torch is not None and torch.cuda.is_available() and torch.cuda.device_count() >= 2) else 3.0
             while True:
-                # Balanced 3.0s cadence so VisualFlowCortex V5 keeps high L4 throughput with zero OOM!
-                time.sleep(3.0)
+                time.sleep(cadence)
                 if getattr(self, "_pause_bg", False):
                     continue
                 tick += 1
@@ -713,7 +755,14 @@ class SelfTrainedLangCortex:
                                 self.corpus_lines.append(doc)
                                 if len(self.corpus_lines) > 16000:
                                     self.corpus_lines.pop(0)
-                        self.replay_step(batch_size=2)
+                        # Alternate real Python code training (50%) and general knowledge replay (50%)!
+                        if (tick % 2 == 1) and len(self.python_corpus) >= 4:
+                            with self.lock:
+                                py_batch = random.sample(self.python_corpus, min(2, len(self.python_corpus)))
+                                self._train_batch_list(py_batch, epochs=1, batch_size=2)
+                                self.python_train_steps += 1
+                        else:
+                            self.replay_step(batch_size=2)
                         if tick % 30 == 0 and not getattr(self, "_pause_bg", False):
                             a, b = random.randint(3, 45), random.randint(3, 45)
                             ans_s = str(a + b)
@@ -813,6 +862,17 @@ class SelfTrainedLangCortex:
                 gen_ids.append(pick)
             return self.bpe.decode(gen_ids).strip()
 
+    @torch.no_grad()
+    def generate_python_code(self, task_prompt, max_tokens=160, temp=0.55):
+        """Genuine from-scratch KSM-20B-V3 neural Python code generation (zero hardcoded templates)."""
+        if not self.ready or torch is None:
+            return ""
+        seed = f"Task: {task_prompt.strip()[:300]}\n```python\n"
+        raw = self.generate_thought(seed, max_tokens=max_tokens, temp=temp, top_p=0.90, rep_penalty=1.12)
+        if "```" in raw:
+            raw = raw.split("```", 1)[0]
+        return raw.strip()
+
     def snapshot(self):
         with self.lock:
             ppl = round(math.exp(min(18.0, self.loss_ema)), 2) if self.loss_ema > 0 else 0.0
@@ -822,6 +882,8 @@ class SelfTrainedLangCortex:
                 "tokenizer": "NativeByteBPE (0% UNK)",
                 "vocab": self.bpe.next_id,
                 "train_steps": self.train_steps,
+                "python_train_steps": getattr(self, "python_train_steps", 0),
+                "python_code_samples": getattr(self, "python_code_samples", 0),
                 "loss_ema": round(self.loss_ema, 3),
                 "perplexity": ppl,
                 "grpo_steps": self.grpo_steps,
