@@ -279,7 +279,7 @@ class SelfTrainedLangCortex:
         self._bg_started = False
         self.effective_params = 0
         self.physical_params = 0
-        self.base_lr = 5e-4
+        self.base_lr = 1.5e-4
         self.brain_vec_provider = None
         self.grpo_steps = 0
         self.grpo_reward_ema = 0.0
@@ -337,11 +337,14 @@ class SelfTrainedLangCortex:
         if self.use_bf16:
             self.all_modules.to(dtype=torch.bfloat16)
         self._build_rope_cache()
-        self.opt = torch.optim.AdamW(self.params, lr=self.base_lr, weight_decay=0.01)
+        self.opt = torch.optim.AdamW(self.params, lr=self.base_lr, weight_decay=0.01, eps=1e-6)
 
     def _update_lr(self):
-        phase = (self.train_steps % 5000) / 5000.0
-        lr = 1e-4 + 0.5 * (self.base_lr - 1e-4) * (1.0 + math.cos(math.pi * phase))
+        if self.train_steps < 200:
+            lr = 1e-5 + (self.base_lr - 1e-5) * (self.train_steps / 200.0)
+        else:
+            phase = ((self.train_steps - 200) % 5000) / 5000.0
+            lr = 3e-5 + 0.5 * (self.base_lr - 3e-5) * (1.0 + math.cos(math.pi * phase))
         for pg in self.opt.param_groups:
             pg["lr"] = lr
 
@@ -438,10 +441,16 @@ class SelfTrainedLangCortex:
                 self.corpus_lines = list(data.get("corpus_tail", []))
                 self._build_model()
                 clean_state = {}
+                n_total_t, n_bad_t = 0, 0
                 for k, v in data["state"].items():
-                    if torch.is_floating_point(v) and not torch.isfinite(v).all():
-                        continue
+                    if torch.is_floating_point(v):
+                        n_total_t += 1
+                        if not torch.isfinite(v).all():
+                            n_bad_t += 1
+                            continue
                     clean_state[k] = v
+                if n_total_t > 0 and (n_bad_t / float(n_total_t)) > 0.10:
+                    raise ValueError(f"checkpoint poisoned ({n_bad_t}/{n_total_t} non-finite tensors); resetting clean")
                 self.all_modules.load_state_dict(clean_state, strict=False)
                 if not math.isfinite(self.loss_ema):
                     self.loss_ema = 5.0
@@ -758,9 +767,11 @@ class SelfTrainedLangCortex:
                         # Alternate real Python code training (50%) and general knowledge replay (50%)!
                         if (tick % 2 == 1) and len(self.python_corpus) >= 4:
                             with self.lock:
+                                s_before = self.train_steps
                                 py_batch = random.sample(self.python_corpus, min(2, len(self.python_corpus)))
                                 self._train_batch_list(py_batch, epochs=1, batch_size=2)
-                                self.python_train_steps += 1
+                                if self.train_steps > s_before:
+                                    self.python_train_steps += 1
                         else:
                             self.replay_step(batch_size=2)
                         if tick % 30 == 0 and not getattr(self, "_pause_bg", False):
