@@ -1048,10 +1048,21 @@ class VisualLearningCortex:
             try:
                 cached = torch.load(cache_path, map_location="cpu", weights_only=False)
                 if isinstance(cached, dict) and cached.get("items"):
+                    items = cached["items"]
+                    if items and len(items[0]) == 3:
+                        c_ag = _encode_visual_text("anime girl", 512, device="cpu")
+                        c_ac = _encode_visual_text("anime character", 512, device="cpu")
+                        c_cs = _encode_visual_text("cinematic scene", 512, device="cpu")
+                        c_ph = _encode_visual_text("photograph", 512, device="cpu")
+                        upgraded = []
+                        for idx, it in enumerate(items):
+                            cs = c_ag if idx < 5000 else (c_ac if idx < 9000 else (c_cs if idx < 12000 else c_ph))
+                            upgraded.append((it[0], it[1], it[2], cs))
+                        items = upgraded
                     with self._data_lock:
-                        self.hf_base_bank.extend(cached["items"])
+                        self.hf_base_bank.extend(items)
                         self.seen_tokens.update(cached.get("tokens", []))
-                    print(f"VisualLearningCortex V5 restored {len(cached['items']):,} modern HQ base images from NVMe cache in <1s!", flush=True)
+                    print(f"VisualLearningCortex V5 restored {len(items):,} modern HQ base images from NVMe cache in <1s!", flush=True)
                     self._hf_seed_done = True
                     return
             except Exception as e:
