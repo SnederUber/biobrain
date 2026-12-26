@@ -423,6 +423,33 @@ if torch is not None:
             return self.shuffle(self.out_conv(F.silu(self.out_norm(u))))
 
 
+    class PatchGANDiscriminator256(nn.Module):
+        """
+        Native Spectral-Normalized 70x70 PatchGAN Discriminator (~1.5M params, zero pretrained weights).
+        Eliminates MSE airbrush blur on SR256 via Hinge adversarial loss + multi-scale feature-matching
+        (native perceptual LPIPS equivalent), forcing crisp anime eyes, lineart, and hair texture!
+        """
+
+        def __init__(self, base_ch=48):
+            super().__init__()
+            sn = nn.utils.spectral_norm
+            self.b1 = nn.Sequential(sn(nn.Conv2d(3, base_ch, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True))
+            self.b2 = nn.Sequential(sn(nn.Conv2d(base_ch, base_ch * 2, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True))
+            self.b3 = nn.Sequential(sn(nn.Conv2d(base_ch * 2, base_ch * 4, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True))
+            self.b4 = nn.Sequential(sn(nn.Conv2d(base_ch * 4, base_ch * 8, 4, stride=1, padding=1)), nn.LeakyReLU(0.2, inplace=True))
+            self.head = sn(nn.Conv2d(base_ch * 8, 1, 4, stride=1, padding=1))
+
+        def forward(self, x, return_feats=False):
+            f1 = self.b1(x)
+            f2 = self.b2(f1)
+            f3 = self.b3(f2)
+            f4 = self.b4(f3)
+            out = self.head(f4)
+            if return_feats:
+                return out, (f1, f2, f3, f4)
+            return out
+
+
     # Keep backward-compatible alias for unit tests
     RectifiedFlowDiTUNetV4 = RectifiedFlowBase64
 
@@ -448,6 +475,7 @@ class VisualLearningCortex:
         self.sr_steps = 0
         self.flow_loss_ema = 0.0
         self.sr_loss_ema = 0.0
+        self.gan_d_loss_ema = 0.0
         self.steps_per_sec = 0.0
         self.base_size = 64
         self.img_size = 256
@@ -529,15 +557,24 @@ class VisualLearningCortex:
         for p in self.sr_ema.parameters():
             p.requires_grad_(False)
 
+        self.disc = PatchGANDiscriminator256(base_ch=48).to(self.device)
+
         opt_kw = dict(lr=self.base_lr, weight_decay=1e-4, betas=(0.9, 0.99))
+        d_kw = dict(lr=2e-4, weight_decay=1e-4, betas=(0.5, 0.99))
         try:
             self.opt = torch.optim.AdamW(self.model.parameters(), fused=(self.device.type == "cuda"), **opt_kw)
             self.sr_opt = torch.optim.AdamW(self.sr_model.parameters(), fused=(self.device.type == "cuda"), **opt_kw)
+            self.disc_opt = torch.optim.AdamW(self.disc.parameters(), fused=(self.device.type == "cuda"), **d_kw)
         except Exception:
             self.opt = torch.optim.AdamW(self.model.parameters(), **opt_kw)
             self.sr_opt = torch.optim.AdamW(self.sr_model.parameters(), **opt_kw)
+            self.disc_opt = torch.optim.AdamW(self.disc.parameters(), **d_kw)
 
-        self.params_count = sum(p.numel() for p in self.model.parameters()) + sum(p.numel() for p in self.sr_model.parameters())
+        self.params_count = (
+            sum(p.numel() for p in self.model.parameters())
+            + sum(p.numel() for p in self.sr_model.parameters())
+            + sum(p.numel() for p in self.disc.parameters())
+        )
 
         data = ckpt_io.load(self.flow_ckpt_path)
         if data is not None:
@@ -551,6 +588,11 @@ class VisualLearningCortex:
                 if "sr_state" in data:
                     self.sr_model.load_state_dict(data["sr_state"], strict=True)
                     self.sr_ema.load_state_dict(data.get("sr_ema", data["sr_state"]), strict=True)
+                if "disc_state" in data:
+                    try:
+                        self.disc.load_state_dict(data["disc_state"], strict=True)
+                    except Exception:
+                        pass
                 scale = float(data.get("time_scale", 1.0))
                 self.model.time_scale = scale
                 self.ema_model.time_scale = scale
@@ -625,6 +667,7 @@ class VisualLearningCortex:
                     "ema_state": {k: v.detach().cpu() for k, v in self.ema_model.state_dict().items()},
                     "sr_state": {k: v.detach().cpu() for k, v in self.sr_model.state_dict().items()},
                     "sr_ema": {k: v.detach().cpu() for k, v in self.sr_ema.state_dict().items()},
+                    "disc_state": {k: v.detach().cpu() for k, v in self.disc.state_dict().items()},
                 }
         finally:
             self._inference_waiting = False
@@ -946,18 +989,49 @@ class VisualLearningCortex:
                 tvs = ns - xh
 
                 self.sr_model.train()
-                self.sr_opt.zero_grad(set_to_none=True)
+                self.disc.train()
+                # 1. Forward SR256 to predict velocity & reconstructed clean 256px image x0_hat
                 with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                     pvs = self.sr_model(xts, x_low, ts)
-                    ls = self._compute_flow_loss(pvs, tvs, sharp=True)
+                    ls_rec = self._compute_flow_loss(pvs, tvs, sharp=True)
+                    x0_hat = (xts - ts4 * pvs).clamp(-1.0, 1.0)
+
+                # 2. Update PatchGAN Discriminator (Hinge loss on real 256px vs SR-predicted x0_hat)
+                self.disc_opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
+                    d_real = self.disc(xh).float()
+                    d_fake = self.disc(x0_hat.detach()).float()
+                    loss_d = 0.5 * (F.relu(1.0 - d_real).mean() + F.relu(1.0 + d_fake).mean())
+                if torch.isfinite(loss_d):
+                    loss_d.backward()
+                    torch.nn.utils.clip_grad_norm_(self.disc.parameters(), 1.0)
+                    self.disc_opt.step()
+                    dv = float(loss_d.item())
+                    self.gan_d_loss_ema = dv if self.sr_steps == 0 else (0.96 * self.gan_d_loss_ema + 0.04 * dv)
+
+                # 3. Update SR256 Generator with Reconstruction + Adversarial Sharpness + Native Feature-Matching!
+                for p in self.disc.parameters():
+                    p.requires_grad_(False)
+                self.sr_opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
+                    g_fake_logits, f_fake = self.disc(x0_hat, return_feats=True)
+                    with torch.no_grad():
+                        _, f_real = self.disc(xh, return_feats=True)
+                    loss_fm = sum(F.l1_loss(ff.float(), fr.float()) for ff, fr in zip(f_fake, f_real)) / float(len(f_fake))
+                    # Weight adversarial sharpness strongest at low/mid noise where fine eyes/hair live
+                    w_adv = (1.0 - ts).view(Bs, 1, 1, 1)
+                    loss_adv = -(g_fake_logits.float() * w_adv).mean()
+                    ls = ls_rec + 0.08 * loss_fm + 0.025 * loss_adv
                 if torch.isfinite(ls):
                     self._backward(ls, self.sr_scaler)
                     self._optim_step(self.sr_opt, self.sr_model, self.sr_scaler)
                     self.sr_opt.zero_grad(set_to_none=True)
-                    self._update_sr_ema(decay=0.995)
-                    lsv = float(ls.item())
+                    self._update_sr_ema(decay=0.993)
+                    lsv = float(ls_rec.item())
                     self.sr_loss_ema = lsv if self.sr_steps == 0 else (0.96 * self.sr_loss_ema + 0.04 * lsv)
                     self.sr_steps += 1
+                for p in self.disc.parameters():
+                    p.requires_grad_(True)
 
     def _seed_hf_base_datasets(self):
         """Phase 1 Curriculum: Load fast NVMe cache or stream clean captioned HuggingFace base datasets into RAM."""
@@ -1299,7 +1373,7 @@ class VisualLearningCortex:
     def snapshot(self):
         return {
             "ready": self.ready,
-            "version": "V5-Cascaded-64px-to-256px-DiT-SR",
+            "version": "V5-Cascaded-64px-to-256px-DiT-PatchGAN-SR",
             "curriculum_phase": self._curriculum_phase(),
             "base_size": self.base_size,
             "img_size": self.img_size,
@@ -1315,6 +1389,7 @@ class VisualLearningCortex:
             "images_per_sec": round(self.steps_per_sec * self.batch_size, 1),
             "flow_loss_ema": round(self.flow_loss_ema, 4),
             "sr_loss_ema": round(self.sr_loss_ema, 4),
+            "gan_d_loss_ema": round(self.gan_d_loss_ema, 4),
             "params_m": round(getattr(self, "params_count", 0) / 1e6, 1),
             "errors": self.error_count,
         }
