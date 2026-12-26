@@ -539,11 +539,24 @@ class VisualLearningCortex:
     def start(self, background=True):
         if torch is None:
             return False
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if self.device.type == "cuda":
+        if torch.cuda.is_available():
+            v_dev = os.environ.get("BIO_VISUAL_DEVICE", "").strip()
+            if v_dev:
+                self.device = torch.device(v_dev)
+            elif torch.cuda.device_count() >= 2:
+                # On multi-GPU rigs (e.g. Kaggle GPU T4 x2), dedicate cuda:1 to VisualCortex so cuda:0 runs Brain+LLM!
+                self.device = torch.device("cuda:1")
+            else:
+                self.device = torch.device("cuda:0")
             torch.backends.cudnn.benchmark = True
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            vram_gb = torch.cuda.get_device_properties(self.device).total_memory / (1024.0 ** 3)
+            if vram_gb < 18.0:
+                self.batch_size = min(self.batch_size, 32)
+                self.sr_batch_size = min(self.sr_batch_size, 8)
+        else:
+            self.device = torch.device("cpu")
         self.use_bf16 = bool(self.device.type == "cuda" and torch.cuda.is_bf16_supported())
         self.scaler = torch.amp.GradScaler("cuda") if (self.device.type == "cuda" and not self.use_bf16) else None
         self.sr_scaler = torch.amp.GradScaler("cuda") if (self.device.type == "cuda" and not self.use_bf16) else None
@@ -1118,6 +1131,7 @@ class VisualLearningCortex:
                             self.seen_tokens.update(tok_buf)
                         batch_buf.clear()
                         tok_buf.clear()
+                        time.sleep(0.01)
                 if batch_buf:
                     with self._data_lock:
                         self.hf_base_bank.extend(batch_buf)
@@ -1188,7 +1202,7 @@ class VisualLearningCortex:
                         self._log_err("train", e)
                 except Exception as e:
                     self._log_err("train", e)
-                time.sleep(0.002)
+                time.sleep(0.015 if self.batch_size <= 32 else 0.002)
 
         threading.Thread(target=_loop, daemon=True).start()
 
