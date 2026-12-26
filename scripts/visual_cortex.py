@@ -52,6 +52,7 @@ STOP_V = {
     "the", "and", "for", "that", "this", "with", "from", "into", "about", "draw", "paint",
     "sketch", "render", "image", "picture", "photo", "make", "create", "show", "me", "please",
     "style", "like", "very", "really", "hyper", "realistic", "good", "nice", "new", "thing",
+    "generate", "gen", "can", "you", "an", "of", "in", "on", "at", "to", "my", "give", "want",
 }
 
 MAX_PIXELS = 40_000_000
@@ -884,13 +885,17 @@ class VisualLearningCortex:
         steps_now = self.flow_steps
 
         # Curriculum Phase 1 (steps < 25,000): train cleanly on HuggingFace captioned base!
-        # Curriculum Phase 2 (steps >= 25,000): 80% HF base + 20% user's 46,999-image dataset!
-        use_hf = (n_hf >= 16) and (steps_now < PHASE2_START_STEPS or n_disk == 0 or random.random() < 0.80)
+        # Wait until >= 1000 images are loaded (or streaming finished) so restarts NEVER overfit on 32 images!
+        min_hf = 16 if getattr(self, "_hf_seed_done", False) else 1000
+        use_hf = (n_hf >= min_hf) and (steps_now < PHASE2_START_STEPS or n_disk == 0 or random.random() < 0.80)
         if use_hf:
             # Always sample exact fixed batch_size=64 so cuDNN never re-autotunes on growing bank sizes!
             picks = random.sample(hf, self.batch_size) if n_hf >= self.batch_size else random.choices(hf, k=self.batch_size)
             x64 = torch.stack([_u8_to_unit(p[0].flip(-1) if random.random() < 0.5 else p[0]) for p in picks], dim=0)
-            c = torch.stack([p[2] for p in picks], dim=0)
+            # Multi-granularity text conditioning: 40% short subject prompt (e.g. "anime girl"), 60% full caption!
+            c = torch.stack([
+                (p[3] if (len(p) >= 4 and random.random() < 0.40) else p[2]) for p in picks
+            ], dim=0)
             sr_picks = picks[:self.sr_batch_size]
             x256 = torch.stack([_u8_to_unit(p[1]) for p in sr_picks], dim=0)
             return x64, c, x256, "hf_base"
@@ -1009,7 +1014,7 @@ class VisualLearningCortex:
                     dv = float(loss_d.item())
                     self.gan_d_loss_ema = dv if self.sr_steps == 0 else (0.96 * self.gan_d_loss_ema + 0.04 * dv)
 
-                # 3. Update SR256 Generator with Reconstruction + Adversarial Sharpness + Native Feature-Matching!
+                # 3. Update SR256 Generator with Reconstruction + Low-Noise-Gated Adversarial Sharpness!
                 for p in self.disc.parameters():
                     p.requires_grad_(False)
                 self.sr_opt.zero_grad(set_to_none=True)
@@ -1018,10 +1023,12 @@ class VisualLearningCortex:
                     with torch.no_grad():
                         _, f_real = self.disc(xh, return_feats=True)
                     loss_fm = sum(F.l1_loss(ff.float(), fr.float()) for ff, fr in zip(f_fake, f_real)) / float(len(f_fake))
-                    # Weight adversarial sharpness strongest at low/mid noise where fine eyes/hair live
-                    w_adv = (1.0 - ts).view(Bs, 1, 1, 1)
+                    # Only apply PatchGAN adversarial gradient in the actual SR refinement regime (t < 0.55)
+                    # so high-noise x0_hat predictions NEVER cause jagged high-contrast cartoon artifacts!
+                    low_noise_mask = (ts < 0.55).float().view(Bs, 1, 1, 1)
+                    w_adv = ((1.0 - ts).view(Bs, 1, 1, 1) * low_noise_mask)
                     loss_adv = -(g_fake_logits.float() * w_adv).mean()
-                    ls = ls_rec + 0.08 * loss_fm + 0.025 * loss_adv
+                    ls = ls_rec + 0.05 * loss_fm + 0.012 * loss_adv
                 if torch.isfinite(ls):
                     self._backward(ls, self.sr_scaler)
                     self._optim_step(self.sr_opt, self.sr_model, self.sr_scaler)
@@ -1045,6 +1052,7 @@ class VisualLearningCortex:
                         self.hf_base_bank.extend(cached["items"])
                         self.seen_tokens.update(cached.get("tokens", []))
                     print(f"VisualLearningCortex V5 restored {len(cached['items']):,} modern HQ base images from NVMe cache in <1s!", flush=True)
+                    self._hf_seed_done = True
                     return
             except Exception as e:
                 self._log_err("hf_cache_load", e)
@@ -1055,23 +1063,21 @@ class VisualLearningCortex:
             return
 
         # High-aesthetic modern 512px-1024px captioned datasets (14,000 images):
-        # - alfredplpl/anime-with-caption-cc0 (1024px CC0): modern full-body cel-shaded anime + detailed backgrounds
-        # - none-yet/anime-captions (512px): modern vibrant anime characters & scenes with rich descriptions
-        # - brivangl/midjourney-v6-llava (1024px): cinematic high-aesthetic people, objects, lighting & backgrounds
-        # - jxie/flickr8k: real camera photographs (dogs, people, beaches, streets)
+        # Each source includes a short 2-3 word prompt so short user queries ("anime girl") are 100% in-distribution!
         sources = [
-            ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl modern cel shaded full body illustration detailed background", 5000),
-            ("none-yet/anime-captions", "image", ("text",), "anime character vibrant detailed art illustration", 4000),
-            ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic high aesthetic detailed scene", 3000),
-            ("jxie/flickr8k", "image", ("caption_0",), "photo realistic photograph", 2000),
+            ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl", "anime girl modern cel shaded full body illustration detailed background", 5000),
+            ("none-yet/anime-captions", "image", ("text",), "anime character", "anime character vibrant detailed art illustration", 4000),
+            ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 3000),
+            ("jxie/flickr8k", "image", ("caption_0",), "photograph", "photo realistic photograph", 2000),
         ]
         total_added = 0
-        for si, (repo, img_col, txt_cols, prefix, limit) in enumerate(sources):
+        for si, (repo, img_col, txt_cols, short_prompt, prefix, limit) in enumerate(sources):
             try:
                 ds = load_dataset(repo, split="train", streaming=True, token=False)
                 cnt = 0
                 batch_buf = []
                 tok_buf = set()
+                c_short = _encode_visual_text(short_prompt, 512, device="cpu")
                 for row in ds:
                     if cnt >= limit:
                         break
@@ -1091,7 +1097,7 @@ class VisualLearningCortex:
                     raw_txt = " ".join(parts)
                     cap = f"{prefix} {raw_txt} {_v1_auto_caption(u64)}".strip()
                     c_vec = _encode_visual_text(cap, 512, device="cpu")
-                    batch_buf.append((u64, u256, c_vec))
+                    batch_buf.append((u64, u256, c_vec, c_short))
                     tok_buf.update(_v_tokens(cap))
                     cnt += 1
                     total_added += 1
@@ -1119,6 +1125,7 @@ class VisualLearningCortex:
                         self._log_err("hf_cache_save", ce)
             except Exception as e:
                 self._log_err(f"hf_{repo}", e)
+        self._hf_seed_done = True
         print(f"VisualLearningCortex V5 HuggingFace Base Bank complete: {total_added:,} images in RAM", flush=True)
 
     def _start_bg_trainer(self):
