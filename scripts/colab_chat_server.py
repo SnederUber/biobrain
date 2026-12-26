@@ -778,6 +778,15 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
         if _nc is not None:
             rtext, intent, confidence = _rt, _it, _nc
             handled_special = True
+        else:
+            # Never leave rtext empty when intent_cortex routed to code_automation without a template match!
+            reply = _run_biobrain_cli(text)
+            rtext = reply.get("reply", "")
+            intent = str(reply.get("intent", "unknown") or "unknown")
+            confidence = reply.get("confidence", 0.0)
+            feeling = reply.get("feeling", feeling)
+            if not rtext.strip():
+                intent = "unknown"
     if not handled_special and (intent == "reasoning" or is_sym_query) and native_reason is not None:
         thought = ""
         if LANG_CORTEX and LANG_CORTEX.ready and LANG_CORTEX.loss_ema > 0 and LANG_CORTEX.loss_ema < 3.5:
@@ -843,6 +852,24 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
                 rtext = f"That reminds me of **{top_lbl}** from my memory: {top_snip}"
                 intent = "hopfield_memory"
                 confidence = round(min(0.85, float(top_sim)), 3)
+
+    if not (rtext or "").strip():
+        if CONCEPT_GRAPH is not None:
+            gen_fb = CONCEPT_GRAPH.reason_generally(text, cortex=CORTEX, cortex_res=cortex_res, wiki_fn=web_research, lang_cortex=LANG_CORTEX)
+            if gen_fb:
+                rtext = gen_fb
+                intent = "neural_reasoning"
+                confidence = 0.80
+        if not (rtext or "").strip():
+            fb_res = web_research(text)
+            if fb_res:
+                rtext = f"{fb_res['extract']} ([{fb_res['title']}]({fb_res['url']}))"
+                intent = "web_research"
+                confidence = 0.78
+        if not (rtext or "").strip():
+            rtext = "I didn't have a pre-verified code template for that exact task yet — try asking me to build a tool (e.g. prime sieve, Fibonacci, duplicate finder, LRU cache, rate limiter, file watcher, or JWT auth) or paste buggy code with 'fix' for live sandbox repair."
+            intent = "chat"
+            confidence = 0.60
 
     rtext, intent, h_conf = humanize_reply(text, intent, rtext, feeling, cortex_res)
     if h_conf is not None:

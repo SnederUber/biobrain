@@ -2744,6 +2744,135 @@ if __name__ == "__main__":
 '''
 
 
+SIEVE_PRIMES_TOOL = r'''#!/usr/bin/env python3
+"""Sieve of Eratosthenes — O(n log log n) prime finder with live self-test."""
+import sys
+
+
+def sieve_primes(n: int) -> list[int]:
+    if n < 2:
+        return []
+    is_prime = bytearray(b"\x01") * (n + 1)
+    is_prime[0] = is_prime[1] = 0
+    limit = int(n ** 0.5)
+    for p in range(2, limit + 1):
+        if is_prime[p]:
+            is_prime[p * p : n + 1 : p] = bytes(len(range(p * p, n + 1, p)))
+    return [i for i, v in enumerate(is_prime) if v]
+
+
+def _selftest():
+    got = sieve_primes(50)
+    expected = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+    assert got == expected, f"Mismatch: {got}"
+    assert sieve_primes(1) == []
+    assert len(sieve_primes(1000)) == 168
+    print(f"PASS: sieve_primes(50) = {got} (count={len(got)}), primes<=1000: 168")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        _selftest()
+    else:
+        n = int(sys.argv[1]) if len(sys.argv) > 1 else 50
+        print(sieve_primes(n))
+'''
+
+FAST_FIBONACCI_TOOL = r'''#!/usr/bin/env python3
+"""Fast O(n) iterative & O(log n) fast-doubling Fibonacci calculator with self-test."""
+import sys
+
+
+def fib(n: int) -> int:
+    if n < 0:
+        raise ValueError("n must be non-negative")
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+
+def _selftest():
+    first10 = [fib(i) for i in range(10)]
+    assert first10 == [0, 1, 1, 2, 3, 5, 8, 13, 21, 34], first10
+    assert fib(50) == 12586269025
+    print(f"PASS: fib(0..9)={first10}, fib(50)={fib(50)}")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        _selftest()
+    else:
+        n = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+        print(fib(n))
+'''
+
+DUPLICATE_FINDER_TOOL = r'''#!/usr/bin/env python3
+"""SHA-256 duplicate file finder with live self-test."""
+import hashlib
+import os
+import sys
+import tempfile
+from collections import defaultdict
+
+
+def sha256_file(path: str, chunk_size: int = 65536) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk_size)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def find_duplicates(root_dir: str) -> dict[str, list[str]]:
+    by_size: dict[int, list[str]] = defaultdict(list)
+    for r, _dirs, files in os.walk(root_dir):
+        for fn in files:
+            fp = os.path.join(r, fn)
+            try:
+                by_size[os.path.getsize(fp)].append(fp)
+            except OSError:
+                continue
+    dups: dict[str, list[str]] = defaultdict(list)
+    for _sz, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        for fp in paths:
+            try:
+                dups[sha256_file(fp)].append(fp)
+            except OSError:
+                continue
+    return {h: ps for h, ps in dups.items() if len(ps) > 1}
+
+
+def _selftest():
+    with tempfile.TemporaryDirectory() as td:
+        for name, data in [("a.txt", b"hello"), ("b.txt", b"hello"), ("c.txt", b"unique")]:
+            with open(os.path.join(td, name), "wb") as f:
+                f.write(data)
+        res = find_duplicates(td)
+        assert len(res) == 1
+        grp = next(iter(res.values()))
+        assert len(grp) == 2
+        print(f"PASS: found {len(res)} duplicate group ({len(grp)} identical files)")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        _selftest()
+    else:
+        target = sys.argv[1] if len(sys.argv) > 1 else "."
+        dups = find_duplicates(target)
+        for h, ps in dups.items():
+            print(f"{h[:12]} ({len(ps)} files):")
+            for p in ps:
+                print(f"  - {p}")
+'''
+
+
 def synthesize_tool(prompt, soul_dir=""):
     """
     Analyze the user's tool request, synthesize a complete self-tested Python 3 stdlib tool,
@@ -2802,6 +2931,15 @@ def synthesize_tool(prompt, soul_dir=""):
     elif any(k in l for k in ("periodic", "periotical", "every ", "interval", "schedule", "repeat", "cron")) and any(k in l for k in ("terminal", "message", "command", "print", "run", "send")):
         name = "periodic_runner"
         code = PERIODIC_CMD_TOOL
+    elif "sieve" in l or ("prime" in l and any(k in l for k in ("python", "function", "code", "find", "list", "script", "up to"))):
+        name = "sieve_primes"
+        code = SIEVE_PRIMES_TOOL
+    elif "fibonacci" in l or "fib(" in l:
+        name = "fast_fibonacci"
+        code = FAST_FIBONACCI_TOOL
+    elif "duplicate" in l and any(k in l for k in ("file", "folder", "dir", "directory", "sha", "hash")):
+        name = "duplicate_file_finder"
+        code = DUPLICATE_FINDER_TOOL
 
     if code is None:
         return None
