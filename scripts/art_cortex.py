@@ -616,9 +616,17 @@ def draw_image(prompt, soul_dir="", width=3840, height=2160, cortex=None, visual
                 pm = round(getattr(visual_cortex, "params_count", 0) / 1e6, 1)
                 sr_st = getattr(visual_cortex, "sr_steps", 0)
                 phase = visual_cortex._curriculum_phase() if hasattr(visual_cortex, "_curriculum_phase") else "Base"
+                tr = getattr(visual_cortex, "last_circuit_trace", None) or {}
+                circuit_note = ""
+                if tr:
+                    k_ev = tr.get("candidates_evaluated", 1)
+                    win_s = tr.get("winning_seed", seed)
+                    sc_f = tr.get("final_score", 0.0)
+                    p2_tag = " + Pass-2 self-refinement accepted" if tr.get("pass2_accepted") else (" + Pass-2 checked" if tr.get("pass2_ran") else "")
+                    circuit_note = f", V1/V4 Self-Critic picked best of `{k_ev}` drafts (seed `{win_s}`, score `{sc_f:.2f}`{p2_tag})"
                 source_note = (
                     f"Native from-scratch `VisualFlowCortex V5` ({pm}M Cascaded `64×64→256×256` DiT-UNet + Native 4× SR, "
-                    f"{visual_cortex.flow_steps:,} base / {sr_st:,} SR steps, {phase}, seed `{seed}`)"
+                    f"{visual_cortex.flow_steps:,} base / {sr_st:,} SR steps, {phase}{circuit_note})"
                 )
 
         if mental_ref is None:

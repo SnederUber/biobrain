@@ -1224,41 +1224,127 @@ class VisualLearningCortex:
                     return _load_rgb(f.read()), best["label"]
         return None
 
+    def _pfc_plan_prompt(self, prompt):
+        """Prefrontal Visual Intent Planner: cleans filler words and classifies framing intent."""
+        q_toks = _v_tokens(prompt)
+        overlap = len(set(q_toks) & self.seen_tokens)
+        if overlap > 0:
+            clean = " ".join(q_toks[:24])
+        else:
+            clean = "anime girl"
+        p_low = (prompt or "").lower()
+        is_portrait = any(k in p_low for k in ("girl", "boy", "anime", "character", "person", "woman", "man", "portrait", "face", "ninja", "cat", "dog"))
+        return clean, overlap, is_portrait
+
     @_no_grad
-    def imagine_from_scratch(self, prompt, steps=28, seed=42, cfg_scale=4.0, sr_steps=10):
+    def _critic_score_batch(self, x_unit, is_portrait=True):
         """
-        Layer 3 Cascaded Generation:
-          1. Stage 1 (Base64): 28-step Heun ODE with CFG + EMA -> coherent 64x64 subject
-          2. Stage 2 (SR256): 10-step Heun Conditional Refiner -> crisp 256x256 RGB
+        Native V1/V4 + PatchGAN Self-Critic (Zero External AI):
+        Evaluates a batch of (K, 3, H, W) images in [-1, 1] on:
+          1. Learned PatchGAN naturalness (when trained >= 400 SR steps)
+          2. V1 Sobel edge clarity (rewards crisp outlines, penalizes flat blur or chaos)
+          3. V4 tonal & color saturation health (penalizes grayscale/whiteout/blackout collapse)
+          4. Center-weighted subject framing coherence
+        """
+        K = x_unit.shape[0]
+        x01 = ((x_unit + 1.0) * 0.5).clamp(0.0, 1.0).float()
+        lum = 0.299 * x01[:, 0] + 0.587 * x01[:, 1] + 0.114 * x01[:, 2]
+
+        # V1 Edge Clarity (Sobel-like finite differences)
+        gx = (lum[:, :, 1:] - lum[:, :, :-1]).abs()
+        gy = (lum[:, 1:, :] - lum[:, :-1, :]).abs()
+        edge = 0.5 * (gx.mean(dim=(1, 2)) + gy.mean(dim=(1, 2)))
+        # Target crisp edge energy around 0.03-0.14; penalize flat mud (<0.015) or harsh noise (>0.25)
+        edge_sc = (edge * 18.0).clamp(max=1.5) - (edge - 0.22).clamp(min=0.0) * 8.0
+
+        # V4 Color Saturation & Tonal Balance
+        mx = x01.max(dim=1).values
+        mn = x01.min(dim=1).values
+        sat = ((mx - mn) / (mx + 1e-4)).mean(dim=(1, 2))
+        br = lum.mean(dim=(1, 2))
+        con = lum.std(dim=(1, 2))
+        tone_sc = (
+            (sat * 2.2).clamp(max=0.9)
+            - (0.10 - sat).clamp(min=0.0) * 6.0
+            - (br - 0.52).abs() * 1.4
+            + (con * 3.0).clamp(max=0.8)
+            - (0.12 - con).clamp(min=0.0) * 5.0
+        )
+
+        # Center-Focus Framing Coherence (for characters/portraits)
+        H, W = lum.shape[1], lum.shape[2]
+        cy0, cy1 = H // 5, (4 * H) // 5
+        cx0, cx1 = W // 5, (4 * W) // 5
+        c_edge = 0.5 * (
+            gx[:, cy0:cy1, cx0:min(cx1, W - 1)].mean(dim=(1, 2))
+            + gy[:, cy0:min(cy1, H - 1), cx0:cx1].mean(dim=(1, 2))
+        )
+        comp_sc = ((c_edge / (edge + 1e-4)) - 0.85).clamp(-0.5, 0.7) * (0.6 if is_portrait else 0.2)
+
+        # Learned PatchGAN Naturalness Critic
+        if self.sr_steps >= 400 and hasattr(self, "disc"):
+            x256 = x_unit if x_unit.shape[-1] == self.img_size else F.interpolate(
+                x_unit, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False
+            ).clamp(-1.0, 1.0)
+            self.disc.eval()
+            amp_dt, use_amp = self._amp()
+            with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
+                d_logits = self.disc(x256).float().mean(dim=(1, 2, 3))
+            disc_sc = d_logits.clamp(-3.0, 3.0) * 0.65
+        else:
+            disc_sc = torch.zeros((K,), device=x_unit.device, dtype=torch.float32)
+
+        total = disc_sc + edge_sc + tone_sc + comp_sc
+        details = []
+        for k in range(K):
+            details.append({
+                "total": round(float(total[k].item()), 3),
+                "disc": round(float(disc_sc[k].item()), 3),
+                "edge": round(float(edge[k].item()), 4),
+                "sat": round(float(sat[k].item()), 3),
+            })
+        return total, details
+
+    @_no_grad
+    def imagine_from_scratch(self, prompt, steps=28, seed=42, cfg_scale=4.0, sr_steps=10, candidates=4):
+        """
+        Closed-Loop Native Brain Visual-Prefrontal Circuit (Zero External AI):
+          1. Prefrontal Planner: normalizes intent & framing
+          2. Parallel Visual Imagination Burst: generates K=4 mental 64x64 drafts in ONE batched GPU pass
+          3. V1/V4 + PatchGAN Self-Critic: inspects all K drafts, rejects distorted seeds, selects the strongest
+          4. Closed-Loop SR256 Refinement: runs Stage-2 SR Pass 1 -> Self-Critic re-inspection ->
+             optional targeted Pass 2 micro-refinement (kept strictly only if Critic score improves!)
         """
         if not self.ready or torch is None:
             return None
         amp_dt, use_amp = self._amp()
         steps = max(1, int(steps))
-        q_toks = set(_v_tokens(prompt))
-        overlap = len(q_toks & self.seen_tokens)
+        K = max(1, min(4, int(candidates))) if self.device.type == "cuda" else 1
+        cond_prompt, overlap, is_portrait = self._pfc_plan_prompt(prompt)
         eff_cfg = cfg_scale if overlap > 0 else 1.5
-        cond_prompt = prompt if overlap > 0 else "solo anime girl character portrait illustration"
+        cand_seeds = [int(seed) + i * 101 for i in range(K)]
 
         self._inference_waiting = True
         try:
             with self.lock:
-                # --- Stage 1: 64x64 Base DiT-UNet ---
+                # --- Stage 1: Parallel K-Candidate 64x64 Mental Imagination Burst ---
                 net = self.ema_model
                 net.eval()
-                gen = torch.Generator(device=self.device).manual_seed(seed)
-                x = torch.randn((1, 3, self.base_size, self.base_size), generator=gen, device=self.device)
-                c_cond = _encode_visual_text(cond_prompt, 512, device=self.device).unsqueeze(0)
-                c_null = net.null_text
+                xs_init = []
+                for cs in cand_seeds:
+                    g_k = torch.Generator(device=self.device).manual_seed(cs)
+                    xs_init.append(torch.randn((1, 3, self.base_size, self.base_size), generator=g_k, device=self.device))
+                x = torch.cat(xs_init, dim=0)  # (K, 3, 64, 64)
+                c_cond = _encode_visual_text(cond_prompt, 512, device=self.device).unsqueeze(0).expand(K, -1)
+                c_null = net.null_text.expand(K, -1)
                 c_both = torch.cat([c_null, c_cond], dim=0)
 
                 def _v_cfg(x_cur, t_val):
-                    t_b = torch.full((2,), t_val, device=self.device)
+                    t_b = torch.full((2 * K,), t_val, device=self.device)
                     x_b = torch.cat([x_cur, x_cur], dim=0)
                     with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
                         v_uncond, v_cond = net(x_b, t_b, c_both).float().chunk(2, dim=0)
                     v_cfg = v_uncond + eff_cfg * (v_cond - v_uncond)
-                    # True Lin et al. CFG Rescaling in x0-space (preserves rich vibrant color saturation!)
                     x0_c = x_cur - t_val * v_cond
                     x0_g = x_cur - t_val * v_cfg
                     std_c = x0_c.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
@@ -1277,39 +1363,77 @@ class VisualLearningCortex:
                         x = x - 0.5 * dt * (v1 + v2)
                     else:
                         x = x_euler
-                    # Imagen Dynamic Thresholding: prevents oversaturated CFG color blowout!
                     if t1 < 0.35:
-                        q = float(torch.quantile(x.abs().flatten(), 0.995).item())
-                        if q > 1.0:
-                            x = x.clamp(-q, q) / q
-                x64 = x.clamp(-1.0, 1.0)
-                x_low = F.interpolate(x64, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False).clamp(-1.0, 1.0)
+                        for ki in range(K):
+                            q = float(torch.quantile(x[ki].abs().flatten(), 0.995).item())
+                            if q > 1.0:
+                                x[ki] = x[ki].clamp(-q, q) / q
 
-                # --- Stage 2: 64x64 -> 256x256 Full-Image Conditional SR Refiner (sharp SDEdit from t=0.45 once well-converged!) ---
-                if self.sr_steps >= 400 and self.sr_loss_ema < 0.22 and sr_steps > 0:
+                x64_all = x.clamp(-1.0, 1.0)
+                x_low_all = F.interpolate(x64_all, size=(self.img_size, self.img_size), mode="bicubic", align_corners=False).clamp(-1.0, 1.0)
+
+                # --- Stage 2: V1/V4 + PatchGAN Self-Critic Selection ---
+                draft_scores, draft_details = self._critic_score_batch(x_low_all, is_portrait=is_portrait)
+                best_idx = int(torch.argmax(draft_scores).item())
+                win_seed = cand_seeds[best_idx]
+                x_low = x_low_all[best_idx : best_idx + 1]
+
+                def _run_sr_pass(x_init_sr, x_cond_low, t_start_val, n_steps_val, sr_seed):
                     sr = self.sr_ema
                     sr.eval()
-                    t_start = 0.45 if self.sr_steps >= 2000 else 0.25
-                    n_sr = max(20, int(sr_steps))
-                    xs = (1.0 - t_start) * x_low + t_start * torch.randn((1, 3, self.img_size, self.img_size), generator=gen, device=self.device)
-                    dts = t_start / float(n_sr)
-                    for s in range(n_sr):
-                        t1 = t_start - s * dts
+                    g_sr = torch.Generator(device=self.device).manual_seed(sr_seed)
+                    xs = (1.0 - t_start_val) * x_init_sr + t_start_val * torch.randn((1, 3, self.img_size, self.img_size), generator=g_sr, device=self.device)
+                    dts = t_start_val / float(max(1, n_steps_val))
+                    for s in range(max(1, n_steps_val)):
+                        t1 = t_start_val - s * dts
                         t_b = torch.full((1,), t1, device=self.device)
                         with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
-                            v1 = sr(xs, x_low, t_b).float()
+                            v1 = sr(xs, x_cond_low, t_b).float()
                         xs_e = xs - dts * v1
-                        if s < n_sr - 1:
+                        if s < n_steps_val - 1:
                             t2 = torch.full((1,), max(1e-4, t1 - dts), device=self.device)
                             with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
-                                v2 = sr(xs_e, x_low, t2).float()
+                                v2 = sr(xs_e, x_cond_low, t2).float()
                             xs = xs - 0.5 * dts * (v1 + v2)
                         else:
                             xs = xs_e
-                    x_out = xs.clamp(-1.0, 1.0)
+                    return xs.clamp(-1.0, 1.0)
+
+                # --- Stage 3: Closed-Loop SR256 Refinement + Self-Inspection ---
+                pass2_ran = False
+                pass2_accepted = False
+                if self.sr_steps >= 400 and self.sr_loss_ema < 0.22 and sr_steps > 0:
+                    t_start = 0.45 if self.sr_steps >= 2000 else 0.25
+                    n_sr = max(20, int(sr_steps))
+                    x_pass1 = _run_sr_pass(x_low, x_low, t_start, n_sr, win_seed + 31)
+                    sc1, det1 = self._critic_score_batch(x_pass1, is_portrait=is_portrait)
+                    x_out = x_pass1
+                    final_det = det1[0]
+
+                    # Corrective Feedback Loop: if Self-Critic flags low sharpness or low realism, run targeted Pass 2!
+                    if det1[0]["edge"] < 0.024 or det1[0]["disc"] < 0.25:
+                        pass2_ran = True
+                        x_pass2 = _run_sr_pass(x_pass1, x_low, 0.22, 10, win_seed + 97)
+                        sc2, det2 = self._critic_score_batch(x_pass2, is_portrait=is_portrait)
+                        if float(sc2[0].item()) > float(sc1[0].item()):
+                            x_out = x_pass2
+                            final_det = det2[0]
+                            pass2_accepted = True
                 else:
                     x_out = x_low
+                    final_det = draft_details[best_idx]
 
+                self.last_circuit_trace = {
+                    "candidates_evaluated": K,
+                    "winning_seed": win_seed,
+                    "best_draft_score": draft_details[best_idx]["total"],
+                    "rejected_scores": [d["total"] for i, d in enumerate(draft_details) if i != best_idx],
+                    "pass2_ran": pass2_ran,
+                    "pass2_accepted": pass2_accepted,
+                    "final_score": final_det["total"],
+                    "final_edge": final_det["edge"],
+                    "final_sat": final_det["sat"],
+                }
                 return ((x_out[0] + 1.0) * 0.5).permute(1, 2, 0)  # (256, 256, 3) in [0, 1]
         finally:
             self._inference_waiting = False

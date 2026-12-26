@@ -220,6 +220,21 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (256, 256, 3))
         self.assertGreaterEqual(float(out.min()), 0.0)
         self.assertLessEqual(float(out.max()), 1.0)
+        self.assertIsInstance(self.c.last_circuit_trace, dict)
+        self.assertIn("final_score", self.c.last_circuit_trace)
+
+    def test_brain_circuit_critic_prefers_structured_color_over_flat_gray(self):
+        flat_gray = torch.zeros((1, 3, 64, 64))
+        # Structured colorful portrait-like center patch
+        vibrant = torch.full((1, 3, 64, 64), -0.4)
+        vibrant[:, 0, 12:52, 16:48] = 0.85
+        vibrant[:, 1, 20:44, 22:42] = 0.35
+        vibrant[:, 2, 14:30, 18:46] = -0.6
+        batch = torch.cat([flat_gray, vibrant], dim=0)
+        scores, details = self.c._critic_score_batch(batch, is_portrait=True)
+        self.assertGreater(float(scores[1].item()), float(scores[0].item()))
+        self.assertGreater(details[1]["edge"], details[0]["edge"])
+        self.assertGreater(details[1]["sat"], details[0]["sat"])
 
 
 class ErrorLogTests(unittest.TestCase):
