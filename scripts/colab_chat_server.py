@@ -18,8 +18,25 @@ try:
 except Exception:
     classify_prompt_intent = None
 
+def _resolve_biobrain_bin():
+    env_bin = os.environ.get("BIOBRAIN_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    for rel in (
+        os.path.join("build", "biobrain"),
+        os.path.join("build", "biobrain.exe"),
+        os.path.join("build_cpu", "biobrain.exe"),
+        os.path.join("build_cpu", "Release", "biobrain.exe"),
+        os.path.join("build_cpu", "biobrain"),
+    ):
+        cand = os.path.join(ROOT, rel)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(ROOT, "build", "biobrain")
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.environ.get("BIOBRAIN_BIN", os.path.join(ROOT, "build", "biobrain"))
+BIN = _resolve_biobrain_bin()
 SOUL = os.environ.get("BIO_SOUL", os.path.join(ROOT, "soul"))
 FEED = os.environ.get("BIO_FEED", os.path.join(ROOT, "data", "feed"))
 VOICE = os.environ.get("BIO_VOICE", os.path.join(ROOT, "static", "reply.wav"))
@@ -29,11 +46,14 @@ WEB_DIR = os.path.join(ROOT, "web")
 UI_FILES = {"chat.css", "chat.js"}
 MAX_SPIKES = 10 ** 15
 MODES = ("auto", "code", "math")
+ASPECTS = ("1:1", "16:9", "9:16", "4:3", "3:4")
 DRIVE_DEFAULT = "/content/drive/MyDrive/BioBrain_Checkpoints" if os.path.isdir("/content/drive/MyDrive") else os.path.join(ROOT, "checkpoints")
 CKPT_DIR = os.environ.get("BIO_CKPT_DIR", DRIVE_DEFAULT)
 LOCK = threading.Lock()
+CONVO_LOCK = threading.Lock()
 CORTEX = None
 LANG_CORTEX = None
+VISUAL_ENGINE_KIND = "none"
 app = Flask(__name__)
 web_guard.install(app, os.environ.get("BIO_ACCESS_TOKEN", ""))
 app.config["MAX_CONTENT_LENGTH"] = 96 * 1024 * 1024
@@ -55,18 +75,19 @@ def load_convo_history():
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 data = json.load(f)
             if isinstance(data, list):
-                CONVO_HISTORY = data[-MAX_CONVO_TURNS:]
+                with CONVO_LOCK:
+                    CONVO_HISTORY = data[-MAX_CONVO_TURNS:]
         except Exception:
             pass
 
 
-def save_convo_history():
+def _save_convo_locked():
     p = _convo_path()
     if not p:
         return
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + ".tmp"
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(CONVO_HISTORY[-MAX_CONVO_TURNS:], f)
         os.replace(tmp, p)
@@ -74,36 +95,44 @@ def save_convo_history():
         pass
 
 
+def save_convo_history():
+    with CONVO_LOCK:
+        _save_convo_locked()
+
+
 def append_convo_turn(user_text, bot_text, intent):
-    CONVO_HISTORY.append({
-        "user": user_text[:50000],
-        "bot": bot_text[:50000],
-        "intent": intent,
-        "ts": time.time(),
-    })
-    while len(CONVO_HISTORY) > MAX_CONVO_TURNS:
-        CONVO_HISTORY.pop(0)
-    total = sum(len(t["user"]) + len(t["bot"]) for t in CONVO_HISTORY)
-    while total > MAX_CONVO_CHARS and len(CONVO_HISTORY) > 1:
-        dropped = CONVO_HISTORY.pop(0)
-        total -= len(dropped["user"]) + len(dropped["bot"])
-    save_convo_history()
+    with CONVO_LOCK:
+        CONVO_HISTORY.append({
+            "user": user_text[:50000],
+            "bot": bot_text[:50000],
+            "intent": intent,
+            "ts": time.time(),
+        })
+        while len(CONVO_HISTORY) > MAX_CONVO_TURNS:
+            CONVO_HISTORY.pop(0)
+        total = sum(len(t["user"]) + len(t["bot"]) for t in CONVO_HISTORY)
+        while total > MAX_CONVO_CHARS and len(CONVO_HISTORY) > 1:
+            dropped = CONVO_HISTORY.pop(0)
+            total -= len(dropped["user"]) + len(dropped["bot"])
+        _save_convo_locked()
 
 
 def get_context_summary_text(max_turns=8, max_chars=4000):
-    if not CONVO_HISTORY:
-        return ""
-    parts = []
-    for t in CONVO_HISTORY[-max_turns:]:
-        parts.append(f"User: {t['user'][:300]}\nPaul: {t['bot'][:400]}")
+    with CONVO_LOCK:
+        if not CONVO_HISTORY:
+            return ""
+        snap = list(CONVO_HISTORY[-max_turns:])
+    parts = [f"User: {t['user'][:300]}\nPaul: {t['bot'][:400]}" for t in snap]
     return "\n---\n".join(parts)[-max_chars:]
 
 
 def try_answer_from_context(prompt):
-    if not CONVO_HISTORY:
-        return None
+    with CONVO_LOCK:
+        if not CONVO_HISTORY:
+            return None
+        hist_snap = list(CONVO_HISTORY)
     l = prompt.strip().lower()
-    last = CONVO_HISTORY[-1]
+    last = hist_snap[-1]
 
     if any(k in l for k in ("what did i just ask", "what was my last", "my previous question", "what did i say before")):
         return (
@@ -113,8 +142,8 @@ def try_answer_from_context(prompt):
             0.96,
         )
     if re.search(r"what\s+did\s+we\s+(?:just\s+|recently\s+)?talk\s+about", l) or any(k in l for k in ("what have we talked about", "summarize our conversation", "our conversation so far", "chat history", "recall our conversation")):
-        lines = [f"### Active Conversation Working Memory (`{len(CONVO_HISTORY)}` turns, `{sum(len(t['user'])+len(t['bot']) for t in CONVO_HISTORY):,}` chars)\n"]
-        for i, t in enumerate(CONVO_HISTORY[-12:], max(1, len(CONVO_HISTORY) - 11)):
+        lines = [f"### Active Conversation Working Memory (`{len(hist_snap)}` turns, `{sum(len(t['user'])+len(t['bot']) for t in hist_snap):,}` chars)\n"]
+        for i, t in enumerate(hist_snap[-12:], max(1, len(hist_snap) - 11)):
             u_snip = t["user"].replace("\n", " ")[:120]
             lines.append(f"{i}. **You:** {u_snip} *(handled as `{t['intent']}`, {len(t['bot']):,} chars)*")
         return "\n".join(lines), "context_memory", 0.95
@@ -265,14 +294,30 @@ except Exception as _ae:
     draw_art_image = None
 
 VISUAL_CORTEX = None
-try:
-    from visual_cortex import VisualLearningCortex
-    VISUAL_CORTEX = VisualLearningCortex(ckpt_dir=CKPT_DIR)
-    VISUAL_CORTEX.start()
-    print("VisualLearningCortex ready:", VISUAL_CORTEX.snapshot(), flush=True)
-except Exception as _vce:
-    print(f"VisualLearningCortex unavailable ({_vce})", flush=True)
-    VISUAL_CORTEX = None
+_V_ENG = os.environ.get("BIO_VISUAL_ENGINE", "auto").strip().lower()
+_V6_TIER = os.environ.get("BIO_V6_TIER", "300m").strip().lower()
+_V6_CKPT = os.path.join(CKPT_DIR, f"visual_flow_cortex_v6_{_V6_TIER}.pt")
+_USE_V6 = (_V_ENG == "v6") or (_V_ENG == "auto" and os.path.isfile(_V6_CKPT))
+if _USE_V6:
+    try:
+        from visual_cortex_v6 import VisualCortexV6
+        VISUAL_CORTEX = VisualCortexV6(ckpt_dir=CKPT_DIR, tier=_V6_TIER)
+        VISUAL_CORTEX.start()
+        VISUAL_ENGINE_KIND = f"v6-{_V6_TIER}"
+        print(f"VisualCortexV6 ({_V6_TIER}) ready:", VISUAL_CORTEX.snapshot(), flush=True)
+    except Exception as _v6e:
+        print(f"VisualCortexV6 unavailable ({_v6e}); falling back to V5", flush=True)
+        VISUAL_CORTEX = None
+if VISUAL_CORTEX is None:
+    try:
+        from visual_cortex import VisualLearningCortex
+        VISUAL_CORTEX = VisualLearningCortex(ckpt_dir=CKPT_DIR)
+        VISUAL_CORTEX.start()
+        VISUAL_ENGINE_KIND = "v5"
+        print("VisualLearningCortex ready:", VISUAL_CORTEX.snapshot(), flush=True)
+    except Exception as _vce:
+        print(f"VisualLearningCortex unavailable ({_vce})", flush=True)
+        VISUAL_CORTEX = None
 
 try:
     from self_repair_agent import run_autonomous_repair, extract_code_block_from_prompt, FirmKnowledgeVault
@@ -310,24 +355,6 @@ if FirmKnowledgeVault is not None:
         print(f"FirmKnowledgeVault ready at {VAULT.vault_dir} ({n_v} persisted docs loaded)", flush=True)
     except Exception as _ve:
         print(f"FirmKnowledgeVault init error ({_ve})", flush=True)
-
-
-def load_broca():
-    global BROCA
-    if not BROCA_MODEL or BROCA is not None:
-        return BROCA
-    try:
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(BROCA_MODEL)
-        dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else (torch.float16 if torch.cuda.is_available() else torch.float32)
-        mod = AutoModelForCausalLM.from_pretrained(BROCA_MODEL, dtype=dtype, device_map="auto" if torch.cuda.is_available() else None)
-        BROCA = (tok, mod)
-        print(f"Broca renderer loaded: {BROCA_MODEL}", flush=True)
-    except Exception as e:
-        print(f"Broca renderer unavailable ({e}); using pure C++ speech.cpp", flush=True)
-        BROCA = False
-    return BROCA
 
 
 def web_research(query):
@@ -377,65 +404,14 @@ def web_research(query):
 
 
 def remember_fact(note):
+    if not os.path.isfile(BIN):
+        return
     cmd = [BIN, "--memory", SOUL, "--feed", FEED, "--say", "remember that " + note[:300], "--quiet"]
     try:
         subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except Exception:
         pass
 
-
-def render_broca(user_text, reply_obj, prof):
-    intent = str(reply_obj.get("intent", ""))
-    if intent.startswith("tool:") or intent in ("math", "refused", "unknown", "web_research"):
-        return reply_obj.get("reply", "")
-    b = load_broca()
-    if not b:
-        return reply_obj.get("reply", "")
-    tok, mod = b
-    try:
-        import torch
-        is_reasoning = (intent == "reasoning")
-        if is_reasoning:
-            sys_msg = (
-                f"You are the mathematical & analytical reasoning cortex of {prof.get('name', 'Paul')} "
-                f"(a 100B-neuron simulated brain, qualification: {prof.get('qualification', 'Master of Mathematics')}). "
-                f"Solve the user's challenge with complete rigor. Check every algebraic step carefully. "
-                f"Never fabricate a proof, theorem, or computational verification. Distinguish proven results from conjectures. "
-                f"If a problem is an open conjecture or has unresolved cases, state that honestly and prove every case you can rigorously."
-            )
-        else:
-            sys_msg = (
-                f"You are the Broca's area language renderer for {prof.get('name', 'Paul')}, a 100B-neuron simulated human brain. "
-                f"ONLY rephrase the brain's grounded draft reply below into natural plain English. "
-                f"NEVER invent facts, NEVER use LaTeX, and NEVER claim biological consciousness. "
-                f"Keep replies warm, concise, and complete (2-4 sentences).\n"
-                f"Live state: feeling={reply_obj.get('feeling', 'calm')}, intent={intent}, "
-                f"age={prof.get('age_years', '?')}, job={prof.get('job', '')}, partner={prof.get('partner', '')}, "
-                f"neurons={prof.get('brain_neurons', '100000000000')}, learned_synapses={prof.get('brain_learned_synapses', '')}, "
-                f"dopamine={prof.get('brain_dopamine', '')}.\n"
-                f"Brain's grounded draft reply: {reply_obj.get('reply', '')}"
-            )
-        msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_text}]
-        prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        inp = tok(prompt, return_tensors="pt").to(mod.device)
-        ctx_limit = getattr(mod.config, "max_position_embeddings", 32768) or 32768
-        in_len = int(inp["input_ids"].shape[1])
-        budget = max(256, min(MAX_NEW_TOKENS, ctx_limit - in_len - 16))
-        if not is_reasoning:
-            budget = min(budget, 512)
-        with torch.no_grad():
-            out = mod.generate(
-                **inp,
-                max_new_tokens=budget,
-                do_sample=(not is_reasoning),
-                temperature=0.55 if not is_reasoning else 1.0,
-                top_p=0.9 if not is_reasoning else 1.0,
-                eos_token_id=tok.eos_token_id,
-            )
-        gen = tok.decode(out[0][in_len:], skip_special_tokens=True).strip()
-        return gen if gen else reply_obj.get("reply", "")
-    except Exception:
-        return reply_obj.get("reply", "")
 
 def profile():
     out = {}
@@ -567,10 +543,14 @@ def _turn_args(data):
     text = str(data.get("text", "")).strip()
     min_spikes = web_guard.parse_int(data.get("min_spikes"), 0, 0, MAX_SPIKES)
     art_res = str(data.get("art_res", "4k") or "4k")
+    art_aspect = str(data.get("art_aspect", "1:1") or "1:1").strip()
+    if art_aspect not in ASPECTS:
+        art_aspect = "1:1"
+    neg_prompt = str(data.get("neg_prompt", "") or "").strip()[:300]
     mode = str(data.get("mode", "auto") or "auto").lower()
     if mode not in MODES:
         mode = "auto"
-    return text, min_spikes, art_res, mode
+    return text, min_spikes, art_res, mode, art_aspect, neg_prompt
 
 
 @app.route("/status")
@@ -588,6 +568,9 @@ def status():
         age_str = f"{float(raw_age):.1f}" if raw_age else ""
     except Exception:
         age_str = raw_age
+    with CONVO_LOCK:
+        ctx_turns = len(CONVO_HISTORY)
+        ctx_chars = sum(len(t["user"]) + len(t["bot"]) for t in CONVO_HISTORY)
     return jsonify({
         "name": prof.get("name", "Bio"),
         "age_years": age_str,
@@ -597,9 +580,10 @@ def status():
         "qualification": prof.get("qualification", ""),
         "memories": prof.get("meta_total_added", "0"),
         "facts": str(facts),
-        "context_turns": len(CONVO_HISTORY),
-        "context_chars": sum(len(t["user"]) + len(t["bot"]) for t in CONVO_HISTORY),
+        "context_turns": ctx_turns,
+        "context_chars": ctx_chars,
         "max_context_chars": MAX_CONVO_CHARS,
+        "visual_engine": VISUAL_ENGINE_KIND,
         "live_cortex": CORTEX.snapshot() if CORTEX else None,
         "lang_cortex": LANG_CORTEX.snapshot() if LANG_CORTEX else None,
         "visual_cortex": VISUAL_CORTEX.snapshot() if VISUAL_CORTEX else None,
@@ -624,6 +608,8 @@ def _bg_consolidate(lang_text=None, lang_steps=1, fact_note=None):
 
 
 def _run_biobrain_cli(text):
+    if not os.path.isfile(BIN):
+        return {"reply": "", "intent": "unknown", "confidence": 0.0, "feeling": "calm"}
     cmd = [BIN, "--memory", SOUL, "--feed", FEED, "--say", text[:8000], "--quiet"]
     with LOCK:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -638,7 +624,7 @@ def _run_biobrain_cli(text):
     raise RuntimeError("no reply: " + ((r.stderr or "").strip()[-300:] or str(r.returncode)))
 
 
-def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
+def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1", neg_prompt=""):
     low_t = text.strip().lower()
     low_clean = re.sub(r"[!?.,]+$", "", low_t).strip()
     is_fast_greeting = low_clean in (
@@ -720,7 +706,10 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
     if is_art_request and draw_art_image is not None:
         res_map = {"1080p": (1920, 1080), "4k": (3840, 2160), "8k": (7680, 4320), "16k": (15360, 8640)}
         aw, ah = res_map.get(str(art_res or "4k").lower(), (3840, 2160))
-        ares = draw_art_image(text, soul_dir=SOUL, width=aw, height=ah, cortex=CORTEX, visual_cortex=VISUAL_CORTEX)
+        ares = draw_art_image(
+            text, soul_dir=SOUL, width=aw, height=ah, cortex=CORTEX,
+            visual_cortex=VISUAL_CORTEX, aspect=art_aspect, neg_prompt=neg_prompt,
+        )
         rtext = ares["markdown"]
         intent = "tool:art"
         confidence = 0.96
@@ -846,7 +835,7 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
         if new_conf is not None:
             confidence = new_conf
     elif not handled_special and intent == "musing" and LANG_CORTEX is not None:
-        thought = LANG_CORTEX.generate_thought(text, max_words=28)
+        thought = LANG_CORTEX.generate_thought(text, max_tokens=48)
         if thought:
             rtext = thought + f" (feeling {feeling})"
             confidence = 0.72
@@ -898,7 +887,7 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
                 intent = "web_research"
                 confidence = 0.78
         if not (rtext or "").strip():
-            rtext = "I didn't have a pre-verified code template for that exact task yet — try asking me to build a tool (e.g. prime sieve, Fibonacci, duplicate finder, LRU cache, rate limiter, file watcher, or JWT auth) or paste buggy code with 'fix' for live sandbox repair."
+            rtext = "I didn't have enough grounded context for that exact prompt yet — try asking me to solve a math proof, generate or repair Python/C++20 code, draw an image, analyze an uploaded file, or explain a concept."
             intent = "chat"
             confidence = 0.60
 
@@ -942,7 +931,7 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto"):
 def talk():
     data = request.get_json(silent=True) or {}
     try:
-        text, min_spikes, art_res, mode = _turn_args(data)
+        text, min_spikes, art_res, mode, art_aspect, neg_prompt = _turn_args(data)
     except ValueError:
         return jsonify({"error": "min_spikes must be a number"}), 400
     if not text:
@@ -950,7 +939,7 @@ def talk():
     if len(text) > MAX_OUTPUT_CHARS:
         text = text[:MAX_OUTPUT_CHARS]
     try:
-        return jsonify(_process_turn(text, min_spikes=min_spikes, art_res=art_res, mode=mode))
+        return jsonify(_process_turn(text, min_spikes=min_spikes, art_res=art_res, mode=mode, art_aspect=art_aspect, neg_prompt=neg_prompt))
     except subprocess.TimeoutExpired:
         return jsonify({"error": "the brain took too long to answer"}), 504
     except Exception as e:
@@ -961,7 +950,7 @@ def talk():
 def talk_stream():
     data = request.get_json(silent=True) or {}
     try:
-        text, min_spikes, art_res, mode = _turn_args(data)
+        text, min_spikes, art_res, mode, art_aspect, neg_prompt = _turn_args(data)
     except ValueError:
         return jsonify({"error": "min_spikes must be a number"}), 400
     if not text:
@@ -983,7 +972,7 @@ def talk_stream():
             sp_lbl = ""
         yield _sse({"type": "phase", "text": f"Deliberating across 100B neurons & 580T synapses{sp_lbl}…"})
         try:
-            res = _process_turn(text, min_spikes=min_spikes, art_res=art_res, mode=mode)
+            res = _process_turn(text, min_spikes=min_spikes, art_res=art_res, mode=mode, art_aspect=art_aspect, neg_prompt=neg_prompt)
         except Exception as e:
             yield _sse({"type": "error", "error": str(e)})
             return
@@ -1121,6 +1110,22 @@ def api_vault():
     return jsonify(VAULT.summary() if VAULT else {"doc_count": 0, "docs": []})
 
 
+@app.route("/api/vault/<filename>", methods=["DELETE"])
+def api_vault_delete(filename):
+    if VAULT is None:
+        return jsonify({"ok": False, "error": "vault unavailable"}), 503
+    ok = VAULT.delete_doc(filename)
+    return jsonify({"ok": ok, "deleted": filename if ok else None, "doc_count": len(VAULT.docs)}), (200 if ok else 404)
+
+
+@app.route("/api/convo/clear", methods=["POST"])
+def api_convo_clear():
+    with CONVO_LOCK:
+        CONVO_HISTORY.clear()
+        _save_convo_locked()
+    return jsonify({"ok": True, "context_turns": 0})
+
+
 @app.route("/api/grpo_step", methods=["POST"])
 def api_grpo_step():
     if not LANG_CORTEX or not LANG_CORTEX.ready:
@@ -1162,7 +1167,9 @@ def api_download(relpath):
 @app.route("/api/export", methods=["GET"])
 def api_export():
     lines = ["# Conversation with Paul (100B Biophysical Brain)\n"]
-    for i, t in enumerate(CONVO_HISTORY, 1):
+    with CONVO_LOCK:
+        hist_snap = list(CONVO_HISTORY)
+    for i, t in enumerate(hist_snap, 1):
         lines.append(f"## Turn {i} (`{t.get('intent', 'chat')}`)\n\n**You:**\n{t['user']}\n\n**Paul:**\n{t['bot']}\n\n---\n")
     body = "\n".join(lines)
     return Response(
@@ -1187,6 +1194,7 @@ def health():
         "bin": BIN,
         "soul": SOUL,
         "ckpt_dir": CKPT_DIR,
+        "visual_engine": VISUAL_ENGINE_KIND,
         "max_output_chars": MAX_OUTPUT_CHARS,
         "max_spikes": CORTEX.stats.get("max_spikes", 0) if CORTEX else 0,
     })

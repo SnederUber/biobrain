@@ -320,6 +320,15 @@ kbd {
 .md li { margin: 5px 0; padding-left: 2px; }
 .md li::marker { color: var(--faint); }
 .md hr { border: 0; height: 1px; background: var(--line-2); margin: 20px 0; }
+.md blockquote {
+  margin: 10px 0 14px;
+  padding: 6px 14px;
+  border-left: 2px solid var(--accent-line);
+  background: rgba(217, 163, 91, 0.04);
+  border-radius: 0 var(--r-xs) var(--r-xs) 0;
+  color: var(--text-2);
+}
+.md blockquote p { margin: 4px 0; }
 .md a { color: var(--accent-2); text-decoration: underline; text-decoration-color: var(--accent-line); text-underline-offset: 3px; }
 .md a:hover { text-decoration-color: currentColor; }
 .md strong { font-weight: 600; color: #fff; }
@@ -398,6 +407,11 @@ kbd {
   color: #e4e1d8;
   tab-size: 4;
 }
+.tok-kw { color: #e2a765; font-weight: 500; }
+.tok-str { color: #a7c99e; }
+.tok-num { color: #d6b68c; }
+.tok-com { color: #6f6d65; font-style: italic; }
+.tok-fn { color: #d4c4e8; }
 .caret::after {
   content: "";
   display: inline-block;
@@ -505,6 +519,54 @@ kbd {
   font: 500 13px/1.2 var(--mono);
 }
 .field select:hover { box-shadow: inset 0 0 0 1px var(--line-3); }
+.field input[type="text"] {
+  padding: 8px 10px;
+  border: 0; border-radius: var(--r-xs);
+  background: var(--bg-2);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--text);
+  font: 400 12.5px/1.3 var(--mono);
+}
+.field input[type="text"]::placeholder { color: var(--faint); }
+.field input[type="text"]:hover { box-shadow: inset 0 0 0 1px var(--line-3); }
+.mini-btn {
+  padding: 4px 9px;
+  border: 0; border-radius: var(--r-xs);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px rgba(217, 163, 91, 0.28);
+  color: var(--accent-2);
+  font: 500 11.5px/1.2 var(--mono);
+  transition: background-color 0.15s var(--ease), transform 0.12s var(--ease);
+}
+.mini-btn:hover { background: rgba(217, 163, 91, 0.22); }
+.mini-btn:active { transform: scale(0.96); }
+.mini-btn:disabled { opacity: 0.45; cursor: default; }
+.vault-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 6px;
+}
+.vault-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 400 12px/1.3 var(--mono);
+  color: var(--text-2);
+}
+.vault-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-del {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border: 0; border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--faint);
+  font: 500 11px/1.2 var(--mono);
+}
+.vault-del:hover { background: var(--err-soft); color: var(--err); }
 .hint { max-width: var(--thread-w); margin: 9px auto 0; text-align: center; font-size: 12px; color: var(--faint); }
 .hint kbd { font-size: 11px; padding: 1px 4px 2px; }
 

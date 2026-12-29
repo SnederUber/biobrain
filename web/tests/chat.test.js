@@ -113,3 +113,18 @@ test('parseSse skips malformed events', () => {
   const r = ui.parseSse('data: nope\n\n: comment\n\ndata: {"a":1}\n\n');
   assert.deepEqual(r.events, [{a: 1}]);
 });
+
+test('renderMarkdownText supports blockquotes', () => {
+  const html = ui.renderMarkdownText('> hello **world**\n> second line\n\nafter');
+  assert.match(html, /^<blockquote><p>hello <strong>world<\/strong><\/p><p>second line<\/p><\/blockquote><p>after<\/p>$/);
+});
+
+test('highlightCode highlights keywords strings comments and escapes html safely', () => {
+  const py = ui.highlightCode('def add(x): # <script>alert(1)</script>\n    return "ok" + 42', 'python');
+  assert.match(py, /<span class="tok-kw">def<\/span>/);
+  assert.match(py, /<span class="tok-fn">add<\/span>/);
+  assert.match(py, /<span class="tok-com"># &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/span>/);
+  assert.match(py, /<span class="tok-str">&quot;ok&quot;<\/span>/);
+  assert.match(py, /<span class="tok-num">42<\/span>/);
+  assert.ok(!py.includes('<script>'));
+});

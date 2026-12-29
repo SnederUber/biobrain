@@ -88,13 +88,18 @@ def _embed(text, dim=384):
     toks = _tokens(text)
     if not toks:
         return vec
-    for w in toks[:80]:
+    for idx, w in enumerate(toks[:80]):
         h = hashlib.blake2b(w.encode("utf-8"), digest_size=8).digest()
         i1 = ((h[0] << 8) | h[1]) % dim
         i2 = ((h[2] << 8) | h[3]) % dim
         sgn = 1.0 if (h[4] & 1) == 0 else -1.0
         vec[i1] += sgn * 1.4
         vec[i2] -= sgn * 0.7
+        if idx + 1 < min(len(toks), 80):
+            bg = f"{w}_{toks[idx + 1]}".encode("utf-8")
+            hb = hashlib.blake2b(bg, digest_size=4).digest()
+            ib = ((hb[0] << 8) | hb[1]) % dim
+            vec[ib] += (0.85 if (hb[2] & 1) == 0 else -0.85)
         if len(w) >= 4:
             for k in range(min(len(w) - 2, 6)):
                 ht = hashlib.blake2b(w[k : k + 3].encode("utf-8"), digest_size=4).digest()

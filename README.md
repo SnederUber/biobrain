@@ -12,8 +12,8 @@
 |---|---|---|
 | **C++20 / CUDA Whole-Brain Core** | `src/`, `include/biobrain/`, `cuda/` | Biophysical Hodgkin-Huxley / spiking dynamics, glial homeostasis, episodic & semantic memory persistence, life/work simulation, CMake + CTest suite. |
 | **100B-Neuron HINGF Spiking Cortex** | `scripts/live_cortex.py` | 100B-neuron / 580T-synapse / 99B-glia Hierarchical Implicit Neural-Glial Field (`thalamus`, `pfc_cortex`, `cerebellum`, `basal_ganglia_go`, `hippocampus_ca3`), 65k-engram Hopfield CA3 with InfoNCE contrastive encoder, dopamine/ACh/5-HT neuromodulation, NREM/REM replay, dynamic min-spikes sweeps (`10B`–`1Qd`). |
-| **KSM-20B-V3 Native Language Cortex** | `scripts/neural_lang.py` | From-scratch PyTorch Multi-Head Latent Attention (MLA) + Shared/Routed MoE + SwiGLU + RoPE + Multi-Token Prediction (MTP) + Spiking-to-Language Prefix Coupling + native GRPO self-play + `NativeByteBPE` (0% UNK). |
-| **VisualFlowCortex V5 (Image Generation)** | `scripts/visual_cortex.py`, `scripts/art_cortex.py` | From-scratch `32M` 2-stage Cascaded Diffusion (`64×64` CoordConv + 2D-Positional DiT-UNet → `256×256` Conditional Neural SR Refiner), Imagen dynamic thresholding, Adaptive CFG, EMA, Curriculum Pretraining (HuggingFace captioned base → user dataset), plus 4K/8K/16K export & optional 4-pass brushstroke painter. |
+| **KSM-20B-V3 Native Language Cortex** | `scripts/neural_lang.py` | From-scratch PyTorch Multi-Head Latent Attention (MLA) with compressed latent KV-cache (`d_kv=512`), single-pass grouped Shared/Routed MoE, SwiGLU, RoPE, Multi-Token Prediction (MTP), Spiking-to-Language Prefix Coupling, batched KL-regularized GRPO self-play, and rank-ordered lossless `NativeByteBPE` (0% UNK). |
+| **VisualFlowCortex V5 & V6 (Image Generation)** | `scripts/visual_cortex.py`, `scripts/visual_cortex_v6.py`, `scripts/train_v6.py`, `scripts/art_cortex.py` | From-scratch `V5` (`32M` Cascaded `64×64` DiT-UNet → `256×256` SR) and scalable `V6` (`150M`/`300M`/`500M`/`1B` Cross-Attention Latent DiT + Native 8× KL-VAE + 2D-FFT/Sobel + PatchGAN, cached Stage-2 latents, multi-aspect-ratio 2D RoPE, Guidance Interval CFG, negative prompts & V1/V4 Self-Critic), plus 4K/8K/16K export & optional brushstroke painter. |
 | **Native Prefrontal Intent Cortex** | `scripts/intent_cortex.py` | Zero-external-LLM `<0.5ms` semantic prototype intent classifier across 8 cognitive pathways (`art_generation`, `code_automation`, `code_repair`, `math_proof`, `business_marketing`, `writing_essay`, `knowledge_reasoning`, `social_memory`). |
 | **Reasoning, Coding & Business Engines** | `scripts/brain_reasoner.py`, `neural_reasoner.py`, `code_synth.py`, `self_repair_agent.py`, `business_engine.py`, `writing_engine.py` | Symbolic algebra/number-theory prover, multi-hop spreading-activation reasoner, autonomous multi-turn Python/C++20 self-repair sandbox, financial/marketing operations, and grounded essay synthesis. |
 | **Live Chat & Studio UI** | `scripts/colab_chat_server.py`, `web/index.html` | SSE token streaming, collapsible thought traces, live 3D/HUD telemetry, clipboard image paste & file upload, Firm Knowledge Vault, and Google Drive checkpointing. |
@@ -51,7 +51,9 @@ node --test web/tests/chat.test.js
 - `BIO_HOST`: Address the chat server listens on (default `127.0.0.1`). Any other address requires `BIO_ACCESS_TOKEN`.
 - `BIO_ACCESS_TOKEN`: When set, every request needs the key (`?key=` once, then a cookie; or an `X-Bio-Key` header). `scripts/colab_serve.sh` generates one and prints the tunnel URL with it.
 - `BIO_TRUST_CHECKPOINTS=1`: Allow loading checkpoints that contain arbitrary pickled objects. Off by default; a checkpoint that fails the safe load is renamed to `*.unloaded-<time>` instead of being overwritten.
-- `VISUAL_PRIORITY_MODE=1`: Pauses background `KSM-20B` text pretraining so `VisualFlowCortex V3` gets full GPU priority during visual training.
+- `VISUAL_PRIORITY_MODE=1`: Pauses background `KSM-20B` text pretraining so `VisualFlowCortex` gets full GPU priority during visual training.
+- `BIO_VISUAL_ENGINE=auto|v6|v5`: Selects VisualFlowCortex V6 (Native Latent VAE + Cross-Attention DiT) or V5 (`auto` automatically activates V6 when a V6 checkpoint exists in `BIO_CKPT_DIR`).
+- `BIO_V6_TIER=150m|300m|500m|1b`: Model size tier for `VisualFlowCortex V6` (default `300m`).
 
 ---
 

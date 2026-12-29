@@ -58,6 +58,7 @@
           <button type="button" role="menuitem" data-act="checkpoint">Save checkpoint</button>
           <div class="menu-sep" role="separator"></div>
           <button type="button" role="menuitem" data-act="clear">Clear view</button>
+          <button type="button" role="menuitem" data-act="clear-all">Reset working memory</button>
         </div>
       </div>
     </div>
@@ -122,6 +123,18 @@
                       <option value="16k">16K</option>
                     </select>
                   </label>
+                  <label class="field"><span>Aspect ratio (V6)</span>
+                    <select id="art-aspect">
+                      <option value="1:1">1:1 Square</option>
+                      <option value="16:9">16:9 Widescreen</option>
+                      <option value="9:16">9:16 Portrait</option>
+                      <option value="4:3">4:3 Classic</option>
+                      <option value="3:4">3:4 Editorial</option>
+                    </select>
+                  </label>
+                  <label class="field"><span>Negative prompt (optional)</span>
+                    <input type="text" id="neg-prompt" placeholder="blurry, distorted, low contrast" maxlength="300" autocomplete="off">
+                  </label>
                 </div>
               </div>
               <button type="submit" class="send" id="send" aria-label="Send" title="Send"><svg class="ic-send"><use href="#i-send"/></svg><svg class="ic-stop"><use href="#i-stop"/></svg></button>
@@ -164,19 +177,31 @@
         <div class="world-foot mono"><span id="world-pos">pos —</span><span id="world-score">foraged —</span></div>
       </section>
 
+      <section class="card" id="card-visual">
+        <header class="card-head"><h3>Visual cortex</h3><span class="card-meta mono" id="v-engine">—</span></header>
+        <dl class="stats" id="v-stats">
+          <div><dt>Stage</dt><dd id="v-phase">—</dd></div>
+          <div><dt>Parameters</dt><dd id="v-params">—</dd></div>
+          <div><dt>Training steps</dt><dd id="v-steps">—</dd></div>
+          <div><dt>Loss EMA</dt><dd id="v-loss">—</dd></div>
+        </dl>
+      </section>
+
       <section class="card">
-        <header class="card-head"><h3>Model</h3></header>
+        <header class="card-head"><h3>Model</h3><button type="button" class="mini-btn" id="btn-grpo" title="Run a live GRPO self-play step">GRPO step</button></header>
         <dl class="stats" id="stats">
           <div><dt>Trainable params</dt><dd id="s-params">—</dd></div>
           <div><dt>Spiking tile</dt><dd id="s-tile">—</dd></div>
           <div><dt>Language model</dt><dd id="s-lm">—</dd></div>
           <div><dt>LM loss · ppl</dt><dd id="s-loss">—</dd></div>
+          <div><dt>GRPO · Python</dt><dd id="s-grpo">—</dd></div>
           <div><dt>Hopfield memories</dt><dd id="s-hop">—</dd></div>
           <div><dt>Last cycle</dt><dd id="s-cycle">—</dd></div>
           <div><dt>Topics studied</dt><dd id="s-studied">—</dd></div>
           <div><dt>Context turns</dt><dd id="s-ctx">—</dd></div>
           <div><dt>Vault documents</dt><dd id="s-vault">—</dd></div>
         </dl>
+        <ul class="vault-list" id="vault-list" hidden></ul>
       </section>
     </aside>
   </div>

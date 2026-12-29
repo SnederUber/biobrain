@@ -40,14 +40,16 @@
     let html = '';
     let list = '';
     let table = false;
+    let quote = false;
     const closeList = () => { if (list) { html += '</' + list + '>'; list = ''; } };
     const closeTable = () => { if (table) { html += '</tbody></table></div>'; table = false; } };
-    const openList = (kind) => { if (list !== kind) { closeList(); html += '<' + kind + '>'; list = kind; } };
+    const closeQuote = () => { if (quote) { html += '</blockquote>'; quote = false; } };
+    const openList = (kind) => { closeQuote(); if (list !== kind) { closeList(); html += '<' + kind + '>'; list = kind; } };
     for (const raw of lines) {
       const t = raw.trim();
-      if (!t) { closeList(); closeTable(); continue; }
+      if (!t) { closeList(); closeTable(); closeQuote(); continue; }
       if (t.length > 2 && t.startsWith('|') && t.endsWith('|')) {
-        closeList();
+        closeList(); closeQuote();
         const cells = t.slice(1, -1).split('|').map(c => c.trim());
         if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
         if (!table) {
@@ -59,6 +61,14 @@
         continue;
       }
       closeTable();
+      const bq = raw.match(/^\s*>\s?(.*)$/);
+      if (bq) {
+        closeList();
+        if (!quote) { quote = true; html += '<blockquote>'; }
+        html += '<p>' + renderInline(bq[1]) + '</p>';
+        continue;
+      }
+      closeQuote();
       if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) { closeList(); html += '<hr>'; continue; }
       const h = t.match(/^(#{1,4})\s+(.*)$/);
       if (h) {
@@ -76,7 +86,57 @@
     }
     closeList();
     closeTable();
+    closeQuote();
     return html;
+  }
+
+  const KW_SETS = {
+    py: new Set(['def','class','return','import','from','as','if','elif','else','for','while','in','not','and','or','is','None','True','False','try','except','finally','with','yield','lambda','async','await','pass','break','continue','raise','assert','global','nonlocal','del','match','case']),
+    cpp: new Set(['int','long','float','double','void','bool','char','auto','const','constexpr','static','inline','struct','class','template','typename','namespace','using','return','if','else','for','while','do','switch','case','break','continue','new','delete','nullptr','true','false','public','private','protected','virtual','override','noexcept','sizeof','try','catch','throw','include']),
+    js: new Set(['function','const','let','var','return','if','else','for','while','do','switch','case','break','continue','class','extends','new','this','super','import','export','default','from','async','await','try','catch','finally','throw','typeof','instanceof','null','undefined','true','false','of','in']),
+    sh: new Set(['if','then','else','elif','fi','for','in','do','done','while','case','esac','function','export','local','return','exit','set','echo']),
+    sql: new Set(['SELECT','FROM','WHERE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','INDEX','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','AS','AND','OR','NOT','NULL','PRIMARY','KEY']),
+  };
+
+  function _langGroup(lang) {
+    const l = String(lang || '').toLowerCase();
+    if (l === 'python' || l === 'py') return 'py';
+    if (l === 'cpp' || l === 'c++' || l === 'c' || l === 'cc' || l === 'cxx' || l === 'h' || l === 'hpp') return 'cpp';
+    if (l === 'js' || l === 'javascript' || l === 'ts' || l === 'typescript') return 'js';
+    if (l === 'sh' || l === 'bash' || l === 'shell') return 'sh';
+    if (l === 'sql') return 'sql';
+    if (l === 'json') return 'json';
+    return '';
+  }
+
+  function highlightCode(code, lang) {
+    const grp = _langGroup(lang);
+    const src = String(code || '');
+    if (!grp || src.length > 40000) return escHtml(src);
+    const kws = KW_SETS[grp];
+    const tokRe = (grp === 'py' || grp === 'sh')
+      ? /(#[^\n]*|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|\b[A-Za-z_]\w*\b)/g
+      : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|--[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|\b[A-Za-z_]\w*\b)/g;
+    let out = '';
+    let last = 0;
+    for (const m of src.matchAll(tokRe)) {
+      const idx = m.index;
+      if (idx > last) out += escHtml(src.slice(last, idx));
+      const t = m[0];
+      const c0 = t[0];
+      let cls = '';
+      if ((grp === 'py' || grp === 'sh') && c0 === '#') cls = 'tok-com';
+      else if (t.startsWith('//') || t.startsWith('/*') || (grp === 'sql' && t.startsWith('--'))) cls = 'tok-com';
+      else if (c0 === '"' || c0 === "'" || c0 === '`') cls = 'tok-str';
+      else if (c0 >= '0' && c0 <= '9') cls = 'tok-num';
+      else if (kws && (kws.has(t) || (grp === 'sql' && kws.has(t.toUpperCase())))) cls = 'tok-kw';
+      else if (grp === 'json' && (t === 'true' || t === 'false' || t === 'null')) cls = 'tok-kw';
+      else if (src[idx + t.length] === '(') cls = 'tok-fn';
+      out += cls ? '<span class="' + cls + '">' + escHtml(t) + '</span>' : escHtml(t);
+      last = idx + t.length;
+    }
+    if (last < src.length) out += escHtml(src.slice(last));
+    return out;
   }
 
   function splitFences(text) {
@@ -142,7 +202,7 @@
     return {events, rest};
   }
 
-  const api = {escHtml, renderInline, renderMarkdownText, splitFences, formatSpikes, formatCount, fileExt, speakable, parseSse};
+  const api = {escHtml, renderInline, renderMarkdownText, highlightCode, splitFences, formatSpikes, formatCount, fileExt, speakable, parseSse};
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof document === 'undefined') return;
@@ -295,7 +355,7 @@
     head.appendChild(actions);
     const pre = el('pre');
     const code = el('code');
-    code.textContent = part.text;
+    code.innerHTML = highlightCode(part.text, part.lang);
     pre.appendChild(code);
     card.append(head, pre);
     return card;
@@ -510,6 +570,8 @@
           mode: state.mode,
           min_spikes: Number($('min-spikes').value || 0),
           art_res: $('art-res').value || '4k',
+          art_aspect: ($('art-aspect') && $('art-aspect').value) || '1:1',
+          neg_prompt: ($('neg-prompt') && $('neg-prompt').value.trim()) || '',
         }),
         signal: state.abort.signal,
       });
@@ -591,12 +653,19 @@
     });
   }
 
-  for (const id of ['min-spikes', 'art-res']) {
+  for (const id of ['min-spikes', 'art-res', 'art-aspect']) {
     const s = $(id);
+    if (!s) continue;
     const saved = store.get(id, null);
     if (saved !== null && [...s.options].some(o => o.value === saved)) s.value = saved;
     else if (id === 'art-res') s.value = '4k';
+    else if (id === 'art-aspect') s.value = '1:1';
     s.addEventListener('change', () => store.set(id, s.value));
+  }
+  const negIn = $('neg-prompt');
+  if (negIn) {
+    negIn.value = String(store.get('neg-prompt', '') || '');
+    negIn.addEventListener('input', () => store.set('neg-prompt', negIn.value));
   }
 
   function loadVoices() {
@@ -693,6 +762,16 @@
       log.appendChild(emptyTpl.cloneNode(true));
       follow(true);
       toast('View cleared. The server keeps its memory.');
+    } else if (b.dataset.act === 'clear-all') {
+      if (state.busy && state.abort) state.abort.abort();
+      log.innerHTML = '';
+      log.appendChild(emptyTpl.cloneNode(true));
+      follow(true);
+      try {
+        const r = await fetch('/api/convo/clear', {method: 'POST'});
+        if (r.ok) { toast('Working memory reset'); refresh(); }
+        else toast('Could not reset working memory', true);
+      } catch (err) { toast('Could not reach the server', true); }
     } else if (b.dataset.act === 'checkpoint') {
       toast('Saving checkpoint…');
       try {
@@ -920,6 +999,80 @@
     showBanner('This server needs an access key. Open the link printed by <code>colab_serve.sh</code>, which ends in <code>?key=…</code>.');
   }
 
+  const grpoBtn = $('btn-grpo');
+  if (grpoBtn) {
+    grpoBtn.addEventListener('click', async () => {
+      grpoBtn.disabled = true;
+      const a = 7 + Math.floor(Math.random() * 42);
+      const b = 5 + Math.floor(Math.random() * 42);
+      toast('Running GRPO self-play…');
+      try {
+        const r = await fetch('/api/grpo_step', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({prompt: 'Compute ' + a + ' + ' + b + ' =', expected: String(a + b)}),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.ok) {
+          toast('GRPO #' + j.grpo_steps + ' · mean reward ' + Number(j.mean_reward).toFixed(2));
+          refresh();
+        } else {
+          toast(httpError(r.status, j), true);
+        }
+      } catch (e) {
+        toast('Could not reach the server', true);
+      }
+      grpoBtn.disabled = false;
+    });
+  }
+
+  function drawVault(vault) {
+    const ul = $('vault-list');
+    if (!ul) return;
+    const docs = (vault && vault.docs) || [];
+    if (!docs.length) { ul.hidden = true; ul.innerHTML = ''; return; }
+    const sig = docs.map(d => d.filename + ':' + d.chunks).join('|');
+    if (ul.dataset.sig === sig) return;
+    ul.dataset.sig = sig;
+    ul.hidden = false;
+    ul.innerHTML = '';
+    for (const d of docs.slice(0, 8)) {
+      const li = el('li');
+      li.appendChild(el('span', 'vault-name', d.filename + ' (' + d.chunks + ')'));
+      const del = el('button', 'vault-del', 'remove');
+      del.type = 'button';
+      del.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/vault/' + encodeURIComponent(d.filename), {method: 'DELETE'});
+          if (r.ok) { toast('Removed ' + d.filename); ul.dataset.sig = ''; refresh(); }
+          else toast('Could not remove ' + d.filename, true);
+        } catch (err) { toast('Could not reach the server', true); }
+      });
+      li.appendChild(del);
+      ul.appendChild(li);
+    }
+  }
+
+  function drawVisual(vc, engineKind) {
+    if (!vc) {
+      setText('v-engine', 'offline');
+      return;
+    }
+    const isV6 = vc.dit_steps !== undefined;
+    setText('v-engine', engineKind && engineKind !== 'none' ? engineKind.toUpperCase() : (isV6 ? 'V6' : 'V5'));
+    setText('v-phase', vc.phase || (vc.ready ? 'Ready' : 'Loading'));
+    if (isV6) {
+      setText('v-params', vc.params_total_m + 'M (' + vc.params_vae_m + '+' + vc.params_dit_m + ')');
+      setText('v-steps', formatCount(vc.vae_steps) + ' VAE · ' + formatCount(vc.dit_steps) + ' DiT');
+      setText('v-loss', Number(vc.vae_loss_ema || 0).toFixed(3) + ' · ' + Number(vc.dit_loss_ema || 0).toFixed(3));
+    } else {
+      const pm = vc.params_m !== undefined ? vc.params_m + 'M' : formatCount(vc.params_count);
+      setText('v-params', pm);
+      setText('v-steps', formatCount(vc.flow_steps) + ' base · ' + formatCount(vc.sr_steps) + ' SR');
+      setText('v-loss', Number(vc.flow_loss_ema || 0).toFixed(3) + (vc.sr_loss_ema ? ' · ' + Number(vc.sr_loss_ema).toFixed(3) : ''));
+    }
+  }
+
   async function refresh() {
     if (document.hidden) return;
     try {
@@ -950,13 +1103,16 @@
         setText('s-cycle', s.last_cycle_ms !== undefined ? Number(s.last_cycle_ms).toFixed(0) + ' ms · ' + formatSpikes(s.last_spikes) : '—');
         setText('s-studied', formatCount(s.autonomous_studied));
       }
+      drawVisual(j.visual_cortex, j.visual_engine);
       const lm = j.lang_cortex;
       if (lm) {
-        setText('s-lm', lm.ready ? formatCount(lm.physical_params) + ' params' : 'loading');
+        setText('s-lm', lm.ready ? formatCount(lm.physical_params) + (lm.kv_cache ? ' · KV' : '') : 'loading');
         setText('s-loss', lm.ready && lm.loss_ema ? Number(lm.loss_ema).toFixed(2) + ' · ' + Number(lm.perplexity).toFixed(1) : '—');
+        setText('s-grpo', lm.ready ? formatCount(lm.grpo_steps || 0) + ' · ' + formatCount(lm.python_train_steps || 0) + ' py' : '—');
       }
       setText('s-ctx', String(j.context_turns ?? '—'));
       setText('s-vault', j.vault ? String(j.vault.doc_count ?? 0) : '—');
+      drawVault(j.vault);
     } catch (e) {
       state.statusFails++;
       if (!state.busy && state.statusFails >= 2) setStatus('offline', 'Offline');

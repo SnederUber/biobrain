@@ -139,6 +139,8 @@ class LiveEmbodiedCortex:
         }
         self.hopfield_labels = []
         self.hopfield_snippets = []
+        self._hopfield_label_to_idx = {}
+        self._hopfield_cursor = 0
         self._topic_idx = 0
         self.replay_buffer = []
         self.region_activity = {
@@ -157,9 +159,13 @@ class LiveEmbodiedCortex:
             return False
         os.makedirs(cdir, exist_ok=True)
         path = os.path.join(cdir, "cortex_state.pt")
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with self.lock:
             n_h = len(self.hopfield_labels)
+            nz_mask = self.engram_delta.abs().sum(dim=1) > 0
+            nz_idx = torch.nonzero(nz_mask, as_tuple=False).squeeze(-1)
+            if nz_idx.numel() > 65536:
+                nz_idx = nz_idx[:65536]
             payload = {
                 "version": 3,
                 "modules": self.modules,
@@ -182,6 +188,16 @@ class LiveEmbodiedCortex:
                 "hopfield_mem": self.hopfield_mem[:n_h].cpu(),
                 "hopfield_labels": list(self.hopfield_labels),
                 "hopfield_snippets": list(self.hopfield_snippets),
+                "hopfield_cursor": int(self._hopfield_cursor),
+                "engram_sparse_idx": nz_idx.cpu() if nz_idx.numel() > 0 else torch.empty((0,), dtype=torch.long),
+                "engram_sparse_val": self.engram_delta[nz_idx].cpu() if nz_idx.numel() > 0 else torch.empty((0, 4), dtype=self.dtype),
+                "sem_enc": {k: v.detach().cpu() for k, v in self.sem_enc.state_dict().items()} if hasattr(self, "sem_enc") else None,
+                "sem_steps": int(self.sem_steps),
+                "sem_loss_ema": float(self.sem_loss_ema),
+                "replay_buffer": list(self.replay_buffer[:200]),
+                "world_pos": list(self.world_pos),
+                "world_foraged": int(self.world_foraged),
+                "world_bumps": int(self.world_bumps),
                 "body": dict(self.body),
                 "chem": dict(self.chem),
                 "stats": dict(self.stats),
@@ -236,6 +252,27 @@ class LiveEmbodiedCortex:
                 self.hopfield_mem[:n_h].copy_(hm[:n_h].to(self.device, dtype=self.dtype))
                 self.hopfield_labels = list(data.get("hopfield_labels", []))[:n_h]
                 self.hopfield_snippets = list(data.get("hopfield_snippets", []))[:n_h]
+                self._hopfield_label_to_idx = {lbl.lower(): ix for ix, lbl in enumerate(self.hopfield_labels)}
+                self._hopfield_cursor = int(data.get("hopfield_cursor", n_h % max(1, self.hopfield_cap))) % max(1, self.hopfield_cap)
+            e_idx = data.get("engram_sparse_idx")
+            e_val = data.get("engram_sparse_val")
+            if e_idx is not None and e_val is not None and e_idx.numel() > 0:
+                valid = e_idx < self.engram_cap
+                if valid.any():
+                    self.engram_delta[e_idx[valid].to(self.device)] = e_val[valid].to(self.device, dtype=self.dtype)
+            if data.get("sem_enc") is not None and hasattr(self, "sem_enc"):
+                try:
+                    self.sem_enc.load_state_dict(data["sem_enc"], strict=True)
+                except Exception:
+                    pass
+            self.sem_steps = int(data.get("sem_steps", self.sem_steps))
+            self.sem_loss_ema = float(data.get("sem_loss_ema", self.sem_loss_ema))
+            if data.get("replay_buffer"):
+                self.replay_buffer = [tuple(x) for x in data["replay_buffer"][:400]]
+            if data.get("world_pos") and len(data["world_pos"]) == 2:
+                self.world_pos = [int(data["world_pos"][0]), int(data["world_pos"][1])]
+            self.world_foraged = int(data.get("world_foraged", self.world_foraged))
+            self.world_bumps = int(data.get("world_bumps", self.world_bumps))
             self.body.update(data.get("body", {}))
             self.chem.update(data.get("chem", {}))
             self.stats.update(data.get("stats", {}))
@@ -249,7 +286,7 @@ class LiveEmbodiedCortex:
             ckpt_io.preserve(path, f"restore failed: {e}")
             return False
 
-    def start(self, feed_dir="", soul_dir="", ckpt_dir="", on_study_callback=None, on_selftest_callback=None, on_replay_callback=None, on_checkpoint_callback=None):
+    def start(self, feed_dir="", soul_dir="", ckpt_dir="", on_study_callback=None, on_selftest_callback=None, on_replay_callback=None, on_checkpoint_callback=None, start_bg=True):
         if torch is None:
             return False
         self.on_study_callback = on_study_callback
@@ -312,9 +349,10 @@ class LiveEmbodiedCortex:
         restored = self.load_checkpoint(ckpt_dir) if ckpt_dir else False
         if not restored and feed_dir:
             self._bootstrap_predictive_feed(feed_dir, soul_dir)
-        self.running = True
-        t = threading.Thread(target=self._continuous_body_loop, daemon=True)
-        t.start()
+        if start_bg:
+            self.running = True
+            t = threading.Thread(target=self._continuous_body_loop, daemon=True)
+            t.start()
         return True
 
     def _encode_text(self, text, dim):
@@ -373,19 +411,31 @@ class LiveEmbodiedCortex:
                 pos_sim = (ea * eb).sum(dim=-1) / 0.12
                 n_h = len(self.hopfield_labels)
                 if n_h >= 6:
-                    neg_idx = torch.randint(0, n_h, (min(8, n_h),), device=self.device)
+                    pool_k = min(64, n_h)
+                    neg_idx = torch.randint(0, n_h, (pool_k,), device=self.device)
                     negs = self.hopfield_mem[neg_idx].float()
-                    neg_sims = torch.matmul(ea, negs.t()) / 0.12
+                    raw_sims = torch.matmul(ea, negs.t()).squeeze(0)
+                    # Filter out near-duplicates (>0.95) so hard-negative mining never penalizes true positives
+                    mask_non_dup = raw_sims < 0.95
+                    if mask_non_dup.sum() >= 4:
+                        cand_sims = raw_sims[mask_non_dup]
+                        k_hard = min(24, int(cand_sims.numel()))
+                        hard_sims, _ = torch.topk(cand_sims, k_hard)
+                        neg_sims = (hard_sims / 0.12).unsqueeze(0)
+                    else:
+                        neg_sims = (raw_sims[: min(16, pool_k)] / 0.12).unsqueeze(0)
                     logits = torch.cat([pos_sim.unsqueeze(1), neg_sims], dim=1)
                     loss = F.cross_entropy(logits, torch.zeros((1,), dtype=torch.long, device=self.device))
                 else:
                     loss = (1.0 - (ea * eb).sum()).clamp(min=0.0)
-                self.sem_opt.zero_grad(set_to_none=True)
-                loss.backward()
-                self.sem_opt.step()
-                lv = float(loss.item())
-                self.sem_loss_ema = lv if self.sem_steps == 0 else (0.92 * self.sem_loss_ema + 0.08 * lv)
-                self.sem_steps += 1
+                if torch.isfinite(loss):
+                    self.sem_opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.sem_enc.parameters(), 1.0)
+                    self.sem_opt.step()
+                    lv = float(loss.item())
+                    self.sem_loss_ema = lv if self.sem_steps == 0 else (0.92 * self.sem_loss_ema + 0.08 * lv)
+                    self.sem_steps += 1
         except Exception:
             pass
 
@@ -423,15 +473,29 @@ class LiveEmbodiedCortex:
     def hopfield_store(self, label, text):
         if not self.ready or not text:
             return
-        idx = len(self.hopfield_labels)
-        if idx >= self.hopfield_cap:
-            idx = idx % self.hopfield_cap
-            self.hopfield_labels[idx] = label[:80]
-            self.hopfield_snippets[idx] = text[:320]
+        lbl = (label or text[:50])[:80]
+        snip = text[:320]
+        key = lbl.lower()
+        existing = self._hopfield_label_to_idx.get(key)
+        if existing is not None and existing < len(self.hopfield_labels):
+            idx = existing
+            self.hopfield_labels[idx] = lbl
+            self.hopfield_snippets[idx] = snip
+        elif len(self.hopfield_labels) < self.hopfield_cap:
+            idx = len(self.hopfield_labels)
+            self.hopfield_labels.append(lbl)
+            self.hopfield_snippets.append(snip)
+            self._hopfield_label_to_idx[key] = idx
         else:
-            self.hopfield_labels.append(label[:80])
-            self.hopfield_snippets.append(text[:320])
-        self.hopfield_mem[idx] = self._semantic_embed(f"{label} {text}")
+            idx = self._hopfield_cursor % self.hopfield_cap
+            self._hopfield_cursor = (idx + 1) % self.hopfield_cap
+            old_key = self.hopfield_labels[idx].lower()
+            if self._hopfield_label_to_idx.get(old_key) == idx:
+                del self._hopfield_label_to_idx[old_key]
+            self.hopfield_labels[idx] = lbl
+            self.hopfield_snippets[idx] = snip
+            self._hopfield_label_to_idx[key] = idx
+        self.hopfield_mem[idx] = self._semantic_embed(f"{lbl} {snip}")
         self.stats["hopfield_memories"] = len(self.hopfield_labels)
 
     @torch.no_grad()
@@ -448,12 +512,20 @@ class LiveEmbodiedCortex:
             q = F.normalize(0.5 * q + 0.5 * q_new, dim=0)
         final_sims = torch.mv(M, q)
         self.region_activity["hippocampus_ca3"] = round(float(final_sims.max().item()), 3)
-        k = min(top_k, n)
+        k = min(max(top_k * 2, top_k), n)
         vals, idxs = torch.topk(final_sims, k)
         out = []
+        seen = set()
         for v, ix in zip(vals.tolist(), idxs.tolist()):
             if v > 0.22:
-                out.append((self.hopfield_labels[ix], self.hopfield_snippets[ix], round(v, 3)))
+                lbl = self.hopfield_labels[ix]
+                lk = lbl.lower()
+                if lk in seen:
+                    continue
+                seen.add(lk)
+                out.append((lbl, self.hopfield_snippets[ix], round(v, 3)))
+                if len(out) >= top_k:
+                    break
         return out
 
     @torch.no_grad()
@@ -462,13 +534,14 @@ class LiveEmbodiedCortex:
             return 0.0
         x_t = self._encode_text(title or text[:40], self.rank)
         x_next = self._encode_text(text, self.rank)
-        span = 32768
-        max_s0 = max(1, self.m_cortex - span)
+        span = min(32768, max(1, self.m_cortex))
+        max_s0 = max(1, self.m_cortex - span + 1)
         s0 = (self.stats["concepts_trained"] * span) % max_s0
-        s1 = s0 + span
+        s1 = min(self.m_cortex, s0 + span)
+        actual_span = max(1, s1 - s0)
         u_s, v_s = self.U[s0:s1], self.V[s0:s1]
         h = torch.sigmoid(torch.mv(v_s, x_t) * 4.0)
-        pred = torch.mv(u_s.t(), h).float() / float(span)
+        pred = torch.mv(u_s.t(), h).float() / float(actual_span)
         pred_n = pred / pred.norm().clamp(min=1e-5)
         err = x_next.float() - pred_n
         err_mag = float(err.norm().item())
