@@ -308,11 +308,11 @@ if _USE_V6:
     except Exception as _v6e:
         print(f"VisualCortexV6 unavailable ({_v6e}); falling back to V5", flush=True)
         VISUAL_CORTEX = None
-if VISUAL_CORTEX is None:
+if VISUAL_CORTEX is None and _V_ENG != "off":
     try:
         from visual_cortex import VisualLearningCortex
         VISUAL_CORTEX = VisualLearningCortex(ckpt_dir=CKPT_DIR)
-        VISUAL_CORTEX.start()
+        VISUAL_CORTEX.start(background=(os.environ.get("BIO_VISUAL_BG_TRAIN", "1") != "0"))
         VISUAL_ENGINE_KIND = "v5"
         print("VisualLearningCortex ready:", VISUAL_CORTEX.snapshot(), flush=True)
     except Exception as _vce:
