@@ -329,6 +329,14 @@ if VISUAL_CORTEX is None and _V_ENG != "off":
         VISUAL_CORTEX = None
 
 try:
+    from bio_cortical_live import LiveBioCorticalMemory
+    BIO_CORTICAL = LiveBioCorticalMemory(ckpt_dir=CKPT_DIR)
+    print("BioCorticalV5+Hippocampus live ready:", BIO_CORTICAL.snapshot(), flush=True)
+except Exception as _bce:
+    print(f"BioCortical live layer unavailable ({_bce})", flush=True)
+    BIO_CORTICAL = None
+
+try:
     from self_repair_agent import run_autonomous_repair, extract_code_block_from_prompt, FirmKnowledgeVault
 except Exception as _sre:
     print(f"self_repair_agent unavailable ({_sre})", flush=True)
@@ -723,6 +731,23 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
         intent = "tool:art"
         confidence = 0.96
         handled_special = True
+    if not handled_special and BIO_CORTICAL is not None:
+        # 1-Shot Hippocampal CA3 teaching when user explicitly says "remember that ..." / "remember: ..."
+        _rem_m = re.match(r"^(?:please\s+)?(?:remember\s+that|remember:|teach:)\s+(.+)$", text.strip(), re.I | re.S)
+        if _rem_m:
+            _fact = _rem_m.group(1).strip()
+            _tres = BIO_CORTICAL.teach_one_shot(_fact, _fact, tag="user_memory")
+            rtext = f"Bound in 1-shot Hippocampal CA3 memory (Zero-Backprop, engrams={_tres.get('engrams', 0)}): {_fact}"
+            intent = "bio_cortical_1shot"
+            confidence = 0.96
+            handled_special = True
+        else:
+            _bhit = BIO_CORTICAL.recall(text, min_sim=0.72)
+            if _bhit is not None:
+                rtext = f"{_bhit['value']}\n\n*(Recalled via BioCortical CA3 1-shot memory, match `{_bhit['similarity']}`)*"
+                intent = "bio_cortical_recall"
+                confidence = min(0.97, _bhit["similarity"])
+                handled_special = True
     if not handled_special:
         ctx_hit = try_answer_from_context(text)
         if ctx_hit is not None:
@@ -1199,6 +1224,26 @@ def checkpoint_now():
     return jsonify({"ok": bool(ok_c or ok_l or ok_v), "ckpt_dir": CKPT_DIR, "cortex": ok_c, "lang_cortex": ok_l, "visual_cortex": ok_v})
 
 
+@app.route("/api/bio_teach", methods=["POST"])
+def api_bio_teach():
+    if BIO_CORTICAL is None:
+        return jsonify({"ok": False, "error": "BioCortical live layer unavailable"}), 503
+    data = request.get_json(silent=True) or {}
+    cue = str(data.get("cue", "")).strip()
+    val = str(data.get("value", "")).strip() or cue
+    tag = str(data.get("tag", "user_memory")).strip()
+    return jsonify(BIO_CORTICAL.teach_one_shot(cue, val, tag=tag))
+
+
+@app.route("/api/bio_sleep", methods=["POST"])
+def api_bio_sleep():
+    if BIO_CORTICAL is None:
+        return jsonify({"ok": False, "error": "BioCortical live layer unavailable"}), 503
+    data = request.get_json(silent=True) or {}
+    cycles = max(1, min(64, int(data.get("cycles", 16))))
+    return jsonify(BIO_CORTICAL.sleep_consolidate(ripple_cycles=cycles))
+
+
 @app.route("/health")
 def health():
     return jsonify({
@@ -1207,6 +1252,7 @@ def health():
         "soul": SOUL,
         "ckpt_dir": CKPT_DIR,
         "visual_engine": VISUAL_ENGINE_KIND,
+        "bio_cortical": BIO_CORTICAL.snapshot() if BIO_CORTICAL else None,
         "max_output_chars": MAX_OUTPUT_CHARS,
         "max_spikes": CORTEX.stats.get("max_spikes", 0) if CORTEX else 0,
     })
