@@ -807,7 +807,7 @@ class VisualCortexV6:
         with self.lock:
             x = x_img_unit.to(self.device, non_blocking=True)
             # Freeze encoder completely so latent distribution z never shifts
-            enc_mods = (self.vae.enc_in, self.vae.enc1, self.vae.down1, self.vae.enc2, self.vae.down2, self.vae.enc3, self.vae.down3, self.vae.enc_mid, self.vae.enc_norm, self.vae.to_mu_lv)
+            enc_mods = (self.vae.enc_in, self.vae.enc1, self.vae.down1, self.vae.enc2, self.vae.down2, self.vae.enc3, self.vae.down3, self.vae.enc_mid, self.vae.enc_norm, self.vae.to_moments)
             for m in enc_mods:
                 m.eval()
                 for p in m.parameters():
