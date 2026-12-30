@@ -910,13 +910,43 @@ class SelfTrainedLangCortex:
                             doc = f"Task: {q[:300]}\n{a[:1200]}"
                         with self.lock:
                             self.python_corpus.append(doc)
-                            if len(self.python_corpus) > 12000:
+                            if len(self.python_corpus) > 16000:
                                 self.python_corpus.pop(0)
                             self.python_code_samples += 1
                         cnt += 1
                         if cnt % 64 == 0:
                             time.sleep(0.02)
                     print(f"KSM-20B-V3 loaded {cnt:,} real Python code-instruction pairs from {repo}", flush=True)
+                except Exception:
+                    pass
+
+            # Multi-domain Business, Finance, Chatting & General Reasoning datasets (24,000 real pairs)
+            chat_biz_sources = [
+                ("gbharti/finance-alpaca", "instruction", "output", "Business", 8000),
+                ("yahma/alpaca-cleaned", "instruction", "output", "Chat", 8000),
+                ("databricks/databricks-dolly-15k", "instruction", "response", "Reasoning", 8000),
+            ]
+            for repo, q_col, a_col, tag, lim in chat_biz_sources:
+                try:
+                    ds = load_dataset(repo, split="train", streaming=True, token=False)
+                    cnt = 0
+                    for row in ds:
+                        if cnt >= lim:
+                            break
+                        q = (row.get(q_col) or "").strip()
+                        a = (row.get(a_col) or "").strip()
+                        if not q or not a or len(a) < 20:
+                            continue
+                        doc = f"[{tag}] User: {q[:300]}\nAssistant: {a[:1200]}"
+                        with self.lock:
+                            self.corpus_lines.append(doc)
+                            if len(self.corpus_lines) > 32000:
+                                self.corpus_lines.pop(0)
+                            self.streamed_articles += 1
+                        cnt += 1
+                        if cnt % 64 == 0:
+                            time.sleep(0.02)
+                    print(f"KSM-20B-V3 loaded {cnt:,} {tag} pairs from {repo}", flush=True)
                 except Exception:
                     pass
 

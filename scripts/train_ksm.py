@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""
+train_ksm.py — Dedicated Multi-Domain Trainer for BioBrain KSM-20B-V3
+Trains continuously on Coding (Python), Business/Finance, Chatting/Dialogue, and Reasoning!
+"""
+import argparse
+import os
+import random
+import time
+
+from neural_lang import SelfTrainedLangCortex
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt-dir", default="/root/checkpoints")
+    ap.add_argument("--steps", type=int, default=40000)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--batch-size", type=int, default=4)
+    args = ap.parse_args()
+
+    os.makedirs(args.ckpt_dir, exist_ok=True)
+    # Disable the slow 3s background loop inside KSM so this dedicated trainer controls pacing cleanly
+    os.environ["VISUAL_PRIORITY_MODE"] = "1"
+
+    ksm = SelfTrainedLangCortex()
+    ksm.bootstrap("data", "data", ckpt_dir=args.ckpt_dir, epochs=1)
+    print("KSM-20B-V3 ready:", ksm.snapshot(), flush=True)
+
+    # Wait briefly for initial multi-domain HF samples to stream in
+    t_wait = time.time()
+    while (len(getattr(ksm, "python_corpus", [])) < 100 or len(ksm.corpus_lines) < 200) and (time.time() - t_wait < 45):
+        time.sleep(2.0)
+
+    t0 = time.time()
+    step_i = 0
+    while ksm.train_steps < args.steps:
+        py_buf = getattr(ksm, "python_corpus", [])
+        # 50% Coding (Python), 50% Business + Chatting + Reasoning!
+        if (step_i % 2 == 0) and len(py_buf) >= args.batch_size:
+            with ksm.lock:
+                s_before = ksm.train_steps
+                batch = random.sample(py_buf, args.batch_size)
+                ksm._train_batch_list(batch, epochs=1, batch_size=args.batch_size)
+                if ksm.train_steps > s_before:
+                    ksm.python_train_steps += 1
+        elif len(ksm.corpus_lines) >= args.batch_size:
+            ksm.replay_step(batch_size=args.batch_size)
+        else:
+            time.sleep(1.0)
+            continue
+
+        step_i += 1
+        if step_i % 25 == 0:
+            snap = ksm.snapshot()
+            print(
+                f"[KSM step={snap['train_steps']} py={snap['python_train_steps']} "
+                f"loss={snap['loss_ema']:.3f} ppl={snap['perplexity']:.1f} "
+                f"py_samps={snap['python_code_samples']} biz_chat={len(ksm.corpus_lines)}] ({time.time()-t0:.0f}s)",
+                flush=True,
+            )
+        if step_i % args.save_every == 0:
+            ksm.save_checkpoint(args.ckpt_dir)
+            print(f"Saved KSM-20B-V3 checkpoint at step {ksm.train_steps}", flush=True)
+        # Gentle yield so V6-1B shares the 48GB L20 smoothly with zero contention
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()
