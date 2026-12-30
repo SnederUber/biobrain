@@ -857,7 +857,9 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
             intent = "neural_reasoning"
             confidence = 0.88
         elif intent != "question":
-            res = web_research(text)
+            # Only search Wikipedia when the prompt looks like a factual/topic lookup, NOT casual conversation!
+            _looks_factual = wants_gen_reason or any(low_t.startswith(p) for p in ("who ", "where ", "when ", "define ", "tell me about "))
+            res = web_research(text) if _looks_factual else None
             if res:
                 rtext = f"{res['extract']} ([{res['title']}]({res['url']}))"
                 intent = "web_research"
@@ -869,27 +871,28 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
                 _bg_consolidate(lang_text=f"{res['title']}: {res['extract']}", lang_steps=2, fact_note=f"{res['title']}: {res['extract'][:220]}")
             elif cortex_res and cortex_res.get("hopfield_recall"):
                 top_lbl, top_snip, top_sim = cortex_res["hopfield_recall"][0]
-                rtext = f"That reminds me of **{top_lbl}** from my memory: {top_snip}"
-                intent = "hopfield_memory"
-                confidence = round(min(0.85, float(top_sim)), 3)
+                _q_terms = [w for w in re.findall(r"[a-z]{4,}", low_t) if w not in ("that", "this", "with", "from", "just", "only", "like", "what", "have", "about", "your", "talking", "nothing", "good", "really")]
+                _mem_low = f"{top_lbl} {top_snip}".lower()
+                if float(top_sim) >= 0.72 and _q_terms and any(w in _mem_low for w in _q_terms):
+                    rtext = f"That reminds me of **{top_lbl}** from my memory: {top_snip}"
+                    intent = "hopfield_memory"
+                    confidence = round(min(0.85, float(top_sim)), 3)
 
-    if not (rtext or "").strip():
-        if CONCEPT_GRAPH is not None:
-            gen_fb = CONCEPT_GRAPH.reason_generally(text, cortex=CORTEX, cortex_res=cortex_res, wiki_fn=web_research, lang_cortex=LANG_CORTEX)
-            if gen_fb:
-                rtext = gen_fb
-                intent = "neural_reasoning"
-                confidence = 0.80
-        if not (rtext or "").strip():
-            fb_res = web_research(text)
-            if fb_res:
-                rtext = f"{fb_res['extract']} ([{fb_res['title']}]({fb_res['url']}))"
-                intent = "web_research"
-                confidence = 0.78
-        if not (rtext or "").strip():
-            rtext = "I didn't have enough grounded context for that exact prompt yet — try asking me to solve a math proof, generate or repair Python/C++20 code, draw an image, analyze an uploaded file, or explain a concept."
-            intent = "chat"
-            confidence = 0.60
+    # Genuine neural speech from KSM-20B-V3 for open conversation (ZERO hardcoded small-talk templates!)
+    if not (rtext or "").strip() and LANG_CORTEX and LANG_CORTEX.ready:
+        recent_ctx = get_context_summary_text(max_turns=3, max_chars=400)
+        chat_seed = f"{recent_ctx}\n[Chat] User: {text.strip()[:240]}\nAssistant:" if recent_ctx else f"[Chat] User: {text.strip()[:240]}\nAssistant:"
+        neural_chat = LANG_CORTEX.generate_thought(chat_seed, max_tokens=64, temp=0.72)
+        if neural_chat:
+            # Stop cleanly at next turn marker if generated
+            for stop_tok in ("\nUser:", "\n[Chat]", "\n[Business]", "\n[Reasoning]"):
+                if stop_tok in neural_chat:
+                    neural_chat = neural_chat.split(stop_tok, 1)[0]
+            neural_chat = neural_chat.strip()
+        if neural_chat:
+            rtext = neural_chat
+            intent = "neural_chat"
+            confidence = round(max(0.35, min(0.92, 1.0 - (LANG_CORTEX.loss_ema / 10.0))), 2)
 
     rtext, intent, h_conf = humanize_reply(text, intent, rtext, feeling, cortex_res)
     if h_conf is not None:
