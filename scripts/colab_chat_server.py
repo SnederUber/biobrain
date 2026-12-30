@@ -914,12 +914,11 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
 
     # Genuine neural speech from KSM-20B-V3 for open conversation (ZERO hardcoded small-talk templates!)
     if not (rtext or "").strip() and LANG_CORTEX and LANG_CORTEX.ready:
-        recent_ctx = get_context_summary_text(max_turns=3, max_chars=400)
-        chat_seed = f"{recent_ctx}\n[Chat] User: {text.strip()[:240]}\nAssistant:" if recent_ctx else f"[Chat] User: {text.strip()[:240]}\nAssistant:"
-        neural_chat = LANG_CORTEX.generate_thought(chat_seed, max_tokens=64, temp=0.72)
+        # Match exact training format ("[Chat] User: ...\nAssistant: ") without leaking code/image markdown into chat!
+        chat_seed = f"[Chat] User: {text.strip()[:280]}\nAssistant: "
+        neural_chat = LANG_CORTEX.generate_thought(chat_seed, max_tokens=72, temp=0.65, top_p=0.88, rep_penalty=1.18)
         if neural_chat:
-            # Stop cleanly at next turn marker if generated
-            for stop_tok in ("\nUser:", "\n[Chat]", "\n[Business]", "\n[Reasoning]"):
+            for stop_tok in ("\nUser:", "\n[Chat]", "\n[Business]", "\n[Reasoning]", "\nTask:", "```"):
                 if stop_tok in neural_chat:
                     neural_chat = neural_chat.split(stop_tok, 1)[0]
             neural_chat = neural_chat.strip()

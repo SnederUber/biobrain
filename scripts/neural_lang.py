@@ -535,6 +535,8 @@ class SelfTrainedLangCortex:
                 "max_seq": self.max_seq,
                 "bpe": self.bpe.state_dict(),
                 "train_steps": self.train_steps,
+                "python_train_steps": getattr(self, "python_train_steps", 0),
+                "python_code_samples": getattr(self, "python_code_samples", 0),
                 "loss_ema": self.loss_ema,
                 "grpo_steps": self.grpo_steps,
                 "grpo_reward_ema": self.grpo_reward_ema,
@@ -578,6 +580,8 @@ class SelfTrainedLangCortex:
                     raise ValueError(f"checkpoint poisoned ({n_bad_t}/{n_total_t} non-finite tensors); resetting clean")
                 self.bpe.load_state_dict(data["bpe"])
                 self.train_steps = data.get("train_steps", 0)
+                self.python_train_steps = int(data.get("python_train_steps", 0))
+                self.python_code_samples = int(data.get("python_code_samples", 0))
                 self.loss_ema = data.get("loss_ema", 0.0)
                 self.grpo_steps = int(data.get("grpo_steps", 0))
                 self.grpo_reward_ema = float(data.get("grpo_reward_ema", 0.0))
@@ -1087,6 +1091,8 @@ class SelfTrainedLangCortex:
                 clean_state = {k: v for k, v in data["state"].items() if not (torch.is_floating_point(v) and not torch.isfinite(v).all())}
                 self.all_modules.load_state_dict(clean_state, strict=False)
                 self.train_steps = new_steps
+                self.python_train_steps = int(data.get("python_train_steps", getattr(self, "python_train_steps", 0)))
+                self.python_code_samples = int(data.get("python_code_samples", getattr(self, "python_code_samples", 0)))
                 self.loss_ema = float(data.get("loss_ema", self.loss_ema))
                 self.grpo_steps = int(data.get("grpo_steps", self.grpo_steps))
                 self._ckpt_mtime = mt
