@@ -540,15 +540,18 @@ class VisualCortexV6:
         self.dit_total_steps = 50000
         self.last_circuit_trace = {}
         self.error_count = 0
+        self.inference_only = False
+        self._ckpt_mtime = 0.0
 
     def _amp(self):
         if self.device.type != "cuda":
             return torch.float32, False
         return (torch.bfloat16 if self.use_bf16 else torch.float16), True
 
-    def start(self, device_override=None):
+    def start(self, device_override=None, inference_only=False):
         if torch is None:
             return False
+        self.inference_only = bool(inference_only)
         if device_override:
             self.device = torch.device(device_override)
         elif torch.cuda.is_available():
@@ -565,44 +568,69 @@ class VisualCortexV6:
                 self.vae_batch_size = 8
                 self.dit_batch_size = 16
         self.use_bf16 = bool(self.device.type == "cuda" and torch.cuda.is_bf16_supported())
-        use_ckpt = bool(self.device.type == "cuda" and V6_TIERS[self.tier]["hidden"] >= 1024)
+        use_ckpt = bool(self.device.type == "cuda" and V6_TIERS[self.tier]["hidden"] >= 1024 and not self.inference_only)
 
-        self.vae = NativeLatentVAE(base_ch=96, latent_ch=self.latent_ch).to(self.device)
-        self.disc = PatchGANDiscriminator256(base_ch=48).to(self.device)
-        self.dit = ScalableLatentDiT(
+        inf_dtype = (torch.bfloat16 if self.use_bf16 else torch.float16) if (self.inference_only and self.device.type == "cuda") else torch.float32
+
+        self.vae = NativeLatentVAE(base_ch=96, latent_ch=self.latent_ch).to(self.device, dtype=inf_dtype)
+        self.disc = PatchGANDiscriminator256(base_ch=48).to(self.device, dtype=inf_dtype)
+        self.dit_ema = ScalableLatentDiT(
             tier=self.tier, latent_ch=self.latent_ch, cond_dim=512, time_scale=TIME_SCALE, use_checkpoint=use_ckpt
-        ).to(self.device)
-        self.dit_ema = copy.deepcopy(self.dit).eval()
+        ).to(self.device, dtype=inf_dtype).eval()
         for p in self.dit_ema.parameters():
             p.requires_grad_(False)
 
-        self.vae_opt = torch.optim.AdamW(self.vae.parameters(), lr=1.5e-4, betas=(0.9, 0.99), weight_decay=1e-4)
-        self.disc_opt = torch.optim.AdamW(self.disc.parameters(), lr=2e-4, betas=(0.5, 0.99), weight_decay=1e-4)
-        self.dit_opt = torch.optim.AdamW(self.dit.parameters(), lr=self.dit_base_lr, betas=(0.9, 0.99), weight_decay=1e-4)
-        use_fp16_scaler = bool(self.device.type == "cuda" and not self.use_bf16)
-        self.scaler = torch.amp.GradScaler("cuda") if use_fp16_scaler else None
-        self.disc_scaler = torch.amp.GradScaler("cuda") if use_fp16_scaler else None
+        if self.inference_only:
+            self.dit = self.dit_ema
+            self.vae_opt = self.disc_opt = self.dit_opt = None
+            self.scaler = self.disc_scaler = None
+        else:
+            self.dit = ScalableLatentDiT(
+                tier=self.tier, latent_ch=self.latent_ch, cond_dim=512, time_scale=TIME_SCALE, use_checkpoint=use_ckpt
+            ).to(self.device)
+            self.dit_ema.load_state_dict(self.dit.state_dict())
+            self.vae_opt = torch.optim.AdamW(self.vae.parameters(), lr=1.5e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+            self.disc_opt = torch.optim.AdamW(self.disc.parameters(), lr=2e-4, betas=(0.5, 0.99), weight_decay=1e-4)
+            self.dit_opt = torch.optim.AdamW(self.dit.parameters(), lr=self.dit_base_lr, betas=(0.9, 0.99), weight_decay=1e-4)
+            use_fp16_scaler = bool(self.device.type == "cuda" and not self.use_bf16)
+            self.scaler = torch.amp.GradScaler("cuda") if use_fp16_scaler else None
+            self.disc_scaler = torch.amp.GradScaler("cuda") if use_fp16_scaler else None
 
         self.params_vae = sum(p.numel() for p in self.vae.parameters())
-        self.params_dit = sum(p.numel() for p in self.dit.parameters())
+        self.params_dit = sum(p.numel() for p in self.dit_ema.parameters())
         self.params_total = self.params_vae + self.params_dit + sum(p.numel() for p in self.disc.parameters())
 
+        self._load_weights_from_disk(load_opts=not self.inference_only)
+
+        self.ready = True
+        return True
+
+    def _load_weights_from_disk(self, load_opts=True):
+        if not os.path.isfile(self.ckpt_path):
+            return False
+        try:
+            mtime = os.path.getmtime(self.ckpt_path)
+        except OSError:
+            return False
         data = ckpt_io.load(self.ckpt_path)
-        if data is not None and data.get("tier") == self.tier:
-            try:
+        if data is None or data.get("tier") != self.tier:
+            return False
+        try:
+            with self.lock:
                 self.vae.load_state_dict(data["vae"], strict=True)
-                # Graceful strict=False on DiT allows upgrading older pooled-only V6 checkpoints to V6+CrossAttn!
                 dit_strict = bool(data.get("v6_rev", 1) >= 2)
-                self.dit.load_state_dict(data["dit"], strict=dit_strict)
                 self.dit_ema.load_state_dict(data.get("dit_ema", data["dit"]), strict=dit_strict)
+                if not self.inference_only:
+                    self.dit.load_state_dict(data["dit"], strict=dit_strict)
                 if "disc" in data:
                     self.disc.load_state_dict(data["disc"], strict=True)
-                for opt_key, opt_obj in (("vae_opt", self.vae_opt), ("disc_opt", self.disc_opt), ("dit_opt", self.dit_opt)):
-                    if opt_key in data:
-                        try:
-                            opt_obj.load_state_dict(data[opt_key])
-                        except Exception:
-                            pass
+                if load_opts and not self.inference_only:
+                    for opt_key, opt_obj in (("vae_opt", self.vae_opt), ("disc_opt", self.disc_opt), ("dit_opt", self.dit_opt)):
+                        if opt_key in data and opt_obj is not None:
+                            try:
+                                opt_obj.load_state_dict(data[opt_key])
+                            except Exception:
+                                pass
                 self.vae_steps = int(data.get("vae_steps", 0))
                 self.dit_steps = int(data.get("dit_steps", 0))
                 self.vae_loss_ema = float(data.get("vae_loss_ema", 0.0))
@@ -610,19 +638,37 @@ class VisualCortexV6:
                 self.dit_loss_ema = float(data.get("dit_loss_ema", 0.0))
                 self.gan_d_loss_ema = float(data.get("gan_d_loss_ema", 0.0))
                 self.latent_scale = float(data.get("latent_scale", 1.0))
-                print(
-                    f"Restored VisualFlowCortex V6-{self.tier} ({self.params_total/1e6:.1f}M params, "
-                    f"vae={self.vae_steps}, dit={self.dit_steps})",
-                    flush=True,
-                )
-            except Exception as e:
+                self._ckpt_mtime = mtime
+            del data
+            if self.device is not None and self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            print(
+                f"Restored VisualFlowCortex V6-{self.tier} ({self.params_total/1e6:.1f}M params, "
+                f"vae={self.vae_steps}, dit={self.dit_steps}, inf_only={self.inference_only})",
+                flush=True,
+            )
+            return True
+        except Exception as e:
+            if not self.inference_only:
                 ckpt_io.preserve(self.ckpt_path, f"v6 mismatch: {e}")
+            else:
+                print(f"VisualCortexV6 reload skipped ({e})", flush=True)
+            return False
 
-        self.ready = True
-        return True
+    def reload_if_newer(self):
+        """Hot-reload latest V6 EMA weights whenever background train_v6.py saves a new checkpoint."""
+        if not os.path.isfile(self.ckpt_path):
+            return False
+        try:
+            mtime = os.path.getmtime(self.ckpt_path)
+        except OSError:
+            return False
+        if mtime > self._ckpt_mtime + 1.0:
+            return self._load_weights_from_disk(load_opts=False)
+        return False
 
     def save_checkpoint(self, ckpt_dir=None, include_opt=True):
-        if not self.ready or torch is None:
+        if not self.ready or torch is None or self.inference_only:
             return False
         target_path = os.path.join(ckpt_dir, f"visual_flow_cortex_v6_{self.tier}.pt") if ckpt_dir else self.ckpt_path
         os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
@@ -861,6 +907,8 @@ class VisualCortexV6:
         """
         if not self.ready or torch is None:
             return None
+        if self.inference_only:
+            self.reload_if_newer()
         amp_dt, use_amp = self._amp()
         steps = max(1, int(steps))
         n_drafts = max(1, min(6, int(n_drafts)))

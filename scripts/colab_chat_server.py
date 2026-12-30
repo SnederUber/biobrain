@@ -295,16 +295,25 @@ except Exception as _ae:
 
 VISUAL_CORTEX = None
 _V_ENG = os.environ.get("BIO_VISUAL_ENGINE", "auto").strip().lower()
-_V6_TIER = os.environ.get("BIO_V6_TIER", "300m").strip().lower()
+_V6_TIER_ENV = os.environ.get("BIO_V6_TIER", "auto").strip().lower()
+if _V6_TIER_ENV in ("1b", "500m", "300m", "150m"):
+    _V6_TIER = _V6_TIER_ENV
+else:
+    _V6_TIER = "300m"
+    for _cand_tier in ("1b", "500m", "300m", "150m"):
+        if os.path.isfile(os.path.join(CKPT_DIR, f"visual_flow_cortex_v6_{_cand_tier}.pt")):
+            _V6_TIER = _cand_tier
+            break
 _V6_CKPT = os.path.join(CKPT_DIR, f"visual_flow_cortex_v6_{_V6_TIER}.pt")
 _USE_V6 = (_V_ENG == "v6") or (_V_ENG == "auto" and os.path.isfile(_V6_CKPT))
+_V_INF_ONLY = os.environ.get("BIO_VISUAL_BG_TRAIN", "1").strip().lower() in ("0", "false", "no", "off")
 if _USE_V6:
     try:
         from visual_cortex_v6 import VisualCortexV6
         VISUAL_CORTEX = VisualCortexV6(ckpt_dir=CKPT_DIR, tier=_V6_TIER)
-        VISUAL_CORTEX.start()
+        VISUAL_CORTEX.start(inference_only=_V_INF_ONLY)
         VISUAL_ENGINE_KIND = f"v6-{_V6_TIER}"
-        print(f"VisualCortexV6 ({_V6_TIER}) ready:", VISUAL_CORTEX.snapshot(), flush=True)
+        print(f"VisualCortexV6 ({_V6_TIER}, inf_only={_V_INF_ONLY}) ready:", VISUAL_CORTEX.snapshot(), flush=True)
     except Exception as _v6e:
         print(f"VisualCortexV6 unavailable ({_v6e}); falling back to V5", flush=True)
         VISUAL_CORTEX = None
