@@ -722,6 +722,7 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
     cortex_res = CORTEX.perceive_and_think(text, deep=(intent == "reasoning" or is_sym_query or is_code_challenge), context_text=ctx_text, min_spikes=min_spikes) if CORTEX else None
 
     handled_special = False
+    _pure_brain = os.environ.get("BIO_PURE_BRAIN", "1").strip().lower() not in ("0", "false", "no", "off")
     if is_art_request and draw_art_image is not None:
         res_map = {"1080p": (1920, 1080), "4k": (3840, 2160), "8k": (7680, 4320), "16k": (15360, 8640)}
         aw, ah = res_map.get(str(art_res or "4k").lower(), (3840, 2160))
@@ -750,6 +751,20 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
                 intent = "bio_cortical_recall"
                 confidence = min(0.97, _bhit["similarity"])
                 handled_special = True
+
+    # Pure Brain Mode: route ALL non-image, non-1shot turns directly to KSM-20B-V3 (zero rule engines / zero templates!)
+    if not handled_special and _pure_brain and LANG_CORTEX and LANG_CORTEX.ready:
+        chat_seed = f"[Chat] User: {text.strip()[:300]}\nAssistant: "
+        neural_chat = LANG_CORTEX.generate_thought(chat_seed, max_tokens=96, temp=0.65, top_p=0.88, rep_penalty=1.18)
+        if neural_chat:
+            for stop_tok in ("\nUser:", "\n[Chat]", "\n[Business]", "\n[Reasoning]", "\nTask:"):
+                if stop_tok in neural_chat:
+                    neural_chat = neural_chat.split(stop_tok, 1)[0]
+            neural_chat = neural_chat.strip()
+        rtext = neural_chat or "..."
+        intent = "neural_brain"
+        confidence = round(max(0.35, min(0.95, 1.0 - (LANG_CORTEX.loss_ema / 10.0))), 2)
+        handled_special = True
     if not handled_special:
         ctx_hit = try_answer_from_context(text)
         if ctx_hit is not None:
@@ -929,9 +944,10 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
             intent = "neural_chat"
             confidence = round(max(0.35, min(0.92, 1.0 - (LANG_CORTEX.loss_ema / 10.0))), 2)
 
-    rtext, intent, h_conf = humanize_reply(text, intent, rtext, feeling, cortex_res)
-    if h_conf is not None:
-        confidence = h_conf
+    if not _pure_brain:
+        rtext, intent, h_conf = humanize_reply(text, intent, rtext, feeling, cortex_res)
+        if h_conf is not None:
+            confidence = h_conf
     if LANG_CORTEX and intent not in ("refused",):
         _bg_consolidate(lang_text=text + " " + rtext[:1200], lang_steps=1)
     if len(rtext) > MAX_OUTPUT_CHARS:
