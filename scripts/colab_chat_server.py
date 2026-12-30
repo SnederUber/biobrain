@@ -663,6 +663,8 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
         or ("integer solution" in low_t)
         or any(k in low_t for k in ("difference-free", "maximum possible size", "largest subset", "sidon", "3-ap", "arithmetic progression", "divisor-free", "product-free", "subset of {", "pell", "crt", "mod ", "totient", "tautology", "truth table", "t(n)", "[[", "limit of", "taylor series", "maclaurin", "binomial", "bayes", "minimize ", "maximize "))
         or (low_t.rstrip().endswith("=") and len(low_t) <= 60)
+        or bool(re.search(r"\d\s*[\+\-\*/\^×÷]\s*\d", text))
+        or any(low_t.startswith(p) for p in ("calculate ", "compute ", "evaluate "))
         or any(ch in text for ch in ("²", "³", "√", "∫", "∑"))
         or (len(re.findall(r"\d+", text)) >= 2 and any(k in low_t for k in ("how many", "how much", "altogether", "in total", "remaining")))
     )
