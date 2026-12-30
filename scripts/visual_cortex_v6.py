@@ -796,6 +796,71 @@ class VisualCortexV6:
                 p.requires_grad_(True)
             return float(l_rec.item())
 
+    def train_vae_decoder_only_step(self, x_img_unit, lr=1.0e-4):
+        """
+        Decoder-Only VAE Polish: freezes the VAE encoder 100% so the latent space z is bit-for-bit
+        unchanged (preserving ALL Stage-2 DiT training steps!), while sharpening ONLY the decoder
+        with high-fidelity L1 + MSE + multi-scale Edge + FFT + PatchGAN feature matching
+        (eliminating high-frequency lacey/honeycomb artifacts!).
+        """
+        amp_dt, use_amp = self._amp()
+        with self.lock:
+            x = x_img_unit.to(self.device, non_blocking=True)
+            # Freeze encoder completely so latent distribution z never shifts
+            enc_mods = (self.vae.enc_in, self.vae.enc1, self.vae.down1, self.vae.enc2, self.vae.down2, self.vae.enc3, self.vae.down3, self.vae.enc_mid, self.vae.enc_norm, self.vae.to_mu_lv)
+            for m in enc_mods:
+                m.eval()
+                for p in m.parameters():
+                    p.requires_grad_(False)
+            dec_mods = (self.vae.dec_in, self.vae.dec_mid, self.vae.up3, self.vae.dec3, self.vae.up2, self.vae.dec2, self.vae.up1, self.vae.dec1, self.vae.dec_norm, self.vae.dec_out)
+            for m in dec_mods:
+                m.train()
+                for p in m.parameters():
+                    p.requires_grad_(True)
+            self.disc.eval()
+            for p in self.disc.parameters():
+                p.requires_grad_(False)
+
+            if not hasattr(self, "_dec_opt") or self._dec_opt is None:
+                dec_params = [p for m in dec_mods for p in m.parameters()]
+                self._dec_opt = torch.optim.AdamW(dec_params, lr=lr, betas=(0.9, 0.99), weight_decay=1e-4)
+
+            self._dec_opt.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
+                    mu, _ = self.vae.encode(x)
+            with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
+                recon = self.vae.decode(mu)
+                l_rec = 0.70 * F.l1_loss(recon.float(), x.float()) + 0.30 * F.mse_loss(recon.float(), x.float())
+                l_edge = _multiscale_edge_loss(recon, x)
+                l_fft = _fft_freq_loss(recon, x)
+                _, f_fake = self.disc(recon, return_feats=True)
+                with torch.no_grad():
+                    _, f_real = self.disc(x, return_feats=True)
+                l_fm = sum(F.l1_loss(ff.float(), fr.float()) for ff, fr in zip(f_fake, f_real)) / float(len(f_fake))
+                loss = l_rec + 0.18 * l_edge + 0.10 * l_fft + 0.04 * l_fm
+
+            if torch.isfinite(loss):
+                if self.scaler is not None:
+                    self.scaler.scale(loss).backward()
+                    self.scaler.unscale_(self._dec_opt)
+                    torch.nn.utils.clip_grad_norm_([p for m in dec_mods for p in m.parameters()], 1.0)
+                    self.scaler.step(self._dec_opt)
+                    self.scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_([p for m in dec_mods for p in m.parameters()], 1.0)
+                    self._dec_opt.step()
+                lv = float(l_rec.item())
+                fv = float(l_fft.item())
+                self.vae_loss_ema = 0.96 * self.vae_loss_ema + 0.04 * lv
+                self.vae_fft_ema = 0.96 * self.vae_fft_ema + 0.04 * fv
+            for p in self.vae.parameters():
+                p.requires_grad_(True)
+            for p in self.disc.parameters():
+                p.requires_grad_(True)
+            return float(l_rec.item())
+
     def _dit_step_core(self, z0, c_cond, token_ids=None, grad_accum=1, accum_step=0):
         """Internal DiT rectified-flow update operating directly on normalized latents z0."""
         amp_dt, use_amp = self._amp()
@@ -972,7 +1037,7 @@ class VisualCortexV6:
                         z = z_e
 
                 with torch.amp.autocast("cuda", dtype=amp_dt, enabled=use_amp):
-                    x_img = self.vae.decode(z * max(0.1, self.latent_scale)).float().clamp(-1.0, 1.0)
+                    x_img = self.vae.decode(z.clamp(-3.5, 3.5) * max(0.1, self.latent_scale)).float().clamp(-1.0, 1.0)
                 cand = ((x_img[0] + 1.0) * 0.5).permute(1, 2, 0)
                 if n_drafts == 1:
                     best_img = cand
@@ -996,7 +1061,7 @@ class VisualCortexV6:
             return best_img
 
     # Compatibility adapter so art_cortex.py and colab_chat_server.py can use V6 seamlessly!
-    def imagine_from_scratch(self, prompt, steps=32, seed=42, cfg_scale=3.0, sr_steps=0, neg_prompt="", aspect="1:1", n_drafts=3):
+    def imagine_from_scratch(self, prompt, steps=28, seed=42, cfg_scale=2.2, sr_steps=0, neg_prompt="", aspect="1:1", n_drafts=2):
         return self.imagine_v6(
             prompt, steps=steps, seed=seed, cfg_scale=cfg_scale,
             neg_prompt=neg_prompt, aspect=aspect, n_drafts=n_drafts,

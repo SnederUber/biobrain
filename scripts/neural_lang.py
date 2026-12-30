@@ -592,8 +592,14 @@ class SelfTrainedLangCortex:
                         pass
                 if not math.isfinite(self.loss_ema):
                     self.loss_ema = 5.0
+                self._ckpt_dir = ckpt_dir
+                try:
+                    self._ckpt_mtime = os.path.getmtime(path)
+                except OSError:
+                    self._ckpt_mtime = 0.0
                 self.ready = True
-            self._start_overnight_trainer()
+            if os.environ.get("BIO_KSM_BG_TRAIN", "1").strip().lower() not in ("0", "false", "no", "off"):
+                self._start_overnight_trainer()
             print(f"Restored KSM-20B-V3-MLA ({self.effective_params/1e9:.2f}B eff, ctx={self.max_seq}, steps={self.train_steps}, loss={self.loss_ema:.3f})", flush=True)
             return True
         except Exception as e:
@@ -1055,6 +1061,40 @@ class SelfTrainedLangCortex:
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
+    def reload_if_newer(self):
+        """Hot-reload newer KSM-20B-V3 weights saved by dedicated train_ksm.py without restarting server."""
+        cdir = getattr(self, "_ckpt_dir", "")
+        if not cdir or not self.ready or torch is None:
+            return False
+        path = os.path.join(cdir, "lang_cortex_20b_v3_mla.pt")
+        if not os.path.isfile(path):
+            return False
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            return False
+        if mt <= getattr(self, "_ckpt_mtime", 0.0) + 2.0:
+            return False
+        try:
+            data = ckpt_io.load(path)
+            if data is None or data.get("arch") != "ksm_20b_v3_mla_moe_mtp":
+                return False
+            new_steps = int(data.get("train_steps", 0))
+            if new_steps <= self.train_steps:
+                self._ckpt_mtime = mt
+                return False
+            with self.lock:
+                clean_state = {k: v for k, v in data["state"].items() if not (torch.is_floating_point(v) and not torch.isfinite(v).all())}
+                self.all_modules.load_state_dict(clean_state, strict=False)
+                self.train_steps = new_steps
+                self.loss_ema = float(data.get("loss_ema", self.loss_ema))
+                self.grpo_steps = int(data.get("grpo_steps", self.grpo_steps))
+                self._ckpt_mtime = mt
+            print(f"Hot-reloaded KSM-20B-V3-MLA -> step={self.train_steps} loss={self.loss_ema:.3f}", flush=True)
+            return True
+        except Exception:
+            return False
+
     def learn_online(self, text, steps=1):
         if not self.ready or not text or torch is None:
             return
@@ -1098,6 +1138,7 @@ class SelfTrainedLangCortex:
         """
         if not self.ready or torch is None:
             return
+        self.reload_if_newer()
         amp_dtype, use_amp = self._amp()
         with self.lock:
             self.all_modules.eval()
@@ -1151,6 +1192,7 @@ class SelfTrainedLangCortex:
         return raw.strip()
 
     def snapshot(self):
+        self.reload_if_newer()
         with self.lock:
             ppl = round(math.exp(min(18.0, self.loss_ema)), 2) if self.loss_ema > 0 else 0.0
             return {

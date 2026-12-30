@@ -121,6 +121,7 @@ def main():
     ap.add_argument("--cache-latents", action="store_true", help="Pre-encode Stage-2 VAE latents in RAM for 3-5x speedup")
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--polish-decoder-steps", type=int, default=0, help="Fine-tune ONLY the VAE decoder (encoder frozen -> zero DiT drift!)")
     args = ap.parse_args()
 
     vc = VisualCortexV6(ckpt_dir=args.ckpt_dir, tier=args.tier, img_size=args.img_size)
@@ -155,6 +156,20 @@ def main():
             vc.save_checkpoint()
 
     vc.save_checkpoint()
+    if args.polish_decoder_steps > 0:
+        psnr0, edge0 = eval_vae(vc, val_split)
+        print(f"Starting Decoder-Only VAE Polish ({args.polish_decoder_steps} steps, encoder 100% frozen!) | Before: PSNR={psnr0:.2f} dB Edge-L1={edge0:.4f}", flush=True)
+        for p_step in range(1, args.polish_decoder_steps + 1):
+            picks = random.sample(train_bank, min(vc.vae_batch_size, len(train_bank)))
+            x = torch.stack([_u8_to_unit(p[1].flip(-1) if random.random() < 0.5 else p[1]) for p in picks], dim=0)
+            vc.train_vae_decoder_only_step(x)
+            if p_step % 250 == 0 or p_step == args.polish_decoder_steps:
+                psnr_p, edge_p = eval_vae(vc, val_split)
+                print(f"  [VAE-Dec-Polish {p_step}/{args.polish_decoder_steps}] PSNR={psnr_p:.2f} dB | Edge-L1={edge_p:.4f} | rec={vc.vae_loss_ema:.4f} ({time.time()-t0:.0f}s)", flush=True)
+            if p_step % 1000 == 0 or p_step == args.polish_decoder_steps:
+                vc.save_checkpoint()
+        print("Decoder-Only VAE Polish complete! Resuming Stage-2 Latent DiT with 100% intact DiT weights...", flush=True)
+
     print(f"Stage 1 (NativeLatentVAE) complete at {vc.vae_steps} steps! Starting Stage 2 ({args.tier} CrossAttn Latent DiT)...", flush=True)
 
     latent_cache = build_latent_cache(vc, train_bank, batch_size=max(8, vc.vae_batch_size)) if args.cache_latents else None
