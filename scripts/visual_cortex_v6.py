@@ -579,6 +579,9 @@ class VisualCortexV6:
             if vram_gb < 18.0:
                 self.vae_batch_size = 8
                 self.dit_batch_size = 16
+        if self.img_size >= 512:
+            self.vae_batch_size = min(self.vae_batch_size, 8)
+            self.dit_batch_size = min(self.dit_batch_size, 8)
         self.use_bf16 = bool(self.device.type == "cuda" and torch.cuda.is_bf16_supported())
         use_ckpt = bool(self.device.type == "cuda" and V6_TIERS[self.tier]["hidden"] >= 1024 and not self.inference_only)
 
@@ -650,6 +653,9 @@ class VisualCortexV6:
                 self.dit_loss_ema = float(data.get("dit_loss_ema", 0.0))
                 self.gan_d_loss_ema = float(data.get("gan_d_loss_ema", 0.0))
                 self.latent_scale = float(data.get("latent_scale", 1.0))
+                if self.inference_only and int(data.get("img_size", 0)) >= 128:
+                    self.img_size = int(data["img_size"])
+                    self.latent_size = self.img_size // 8
                 self._ckpt_mtime = mtime
             del data
             if self.device is not None and self.device.type == "cuda":
