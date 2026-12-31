@@ -953,6 +953,11 @@ def _process_turn(text, min_spikes=0, art_res="4k", mode="auto", art_aspect="1:1
     if len(rtext) > MAX_OUTPUT_CHARS:
         rtext = rtext[:MAX_OUTPUT_CHARS]
     append_convo_turn(text, rtext, intent)
+    if BIO_CORTICAL is not None:
+        try:
+            BIO_CORTICAL.observe_turn(text, intent=intent)
+        except Exception:
+            pass
     think_lines = []
     if cortex_res and (cortex_res.get("deliberation_cycles", 1) > 1 or intent.startswith(("reasoning", "tool:", "business:", "writing:"))):
         cycs = cortex_res.get("deliberation_cycles", 1)

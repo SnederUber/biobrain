@@ -166,6 +166,53 @@ def load_modern_dataset(img_size=256, cache_path="", scale="default"):
     return bank
 
 
+def ingest_live_visual_inbox(vc, ckpt_dir, img_size, live_z, live_zf, live_meta):
+    """
+    Scan `<ckpt_dir>/live_visual_inbox/` for newly uploaded user images (or top self-play drafts),
+    VAE-encode them at `img_size` into fp16 latents, and move processed files into `ingested/`.
+    """
+    import json
+    inbox = os.path.join(ckpt_dir, "live_visual_inbox")
+    if not os.path.isdir(inbox):
+        return 0
+    done_dir = os.path.join(inbox, "ingested")
+    os.makedirs(done_dir, exist_ok=True)
+    pngs = sorted(fn for fn in os.listdir(inbox) if fn.endswith(".png"))
+    if not pngs:
+        return 0
+    added = 0
+    for fn in pngs[:16]:
+        img_p = os.path.join(inbox, fn)
+        meta_p = os.path.splitext(img_p)[0] + ".json"
+        try:
+            im = _square(Image.open(img_p).convert("RGB"), img_size)
+            u_hi = _to_u8_chw(im)
+            label = ""
+            if os.path.isfile(meta_p):
+                with open(meta_p, "r", encoding="utf-8") as mf:
+                    label = str(json.load(mf).get("label", "")).strip()
+            cap = f"{label} {_v1_auto_caption(u_hi)}".strip() if label else _v1_auto_caption(u_hi)
+            x = _u8_to_unit(u_hi).unsqueeze(0)
+            z = vc.encode_latents_batch(x).cpu()[0]
+            zf = vc.encode_latents_batch(x.flip(-1)).cpu()[0]
+            c_vec = _encode_visual_text(cap, 512, device="cpu")
+            c_short = _encode_visual_text(label or cap[:48], 512, device="cpu")
+            t_vec = _encode_visual_token_ids(cap, device="cpu")
+            t_short = _encode_visual_token_ids(label or cap[:48], device="cpu")
+            live_z.append(z)
+            live_zf.append(zf)
+            live_meta.append((c_vec, c_short, t_vec, t_short))
+            os.replace(img_p, os.path.join(done_dir, fn))
+            if os.path.isfile(meta_p):
+                os.replace(meta_p, os.path.join(done_dir, os.path.basename(meta_p)))
+            added += 1
+        except Exception:
+            continue
+    if added > 0:
+        print(f"  [LiveInbox] Ingested {added} new live image(s) into {img_size}px training pool (total live={len(live_z)})!", flush=True)
+    return added
+
+
 def build_latent_cache(vc, bank, batch_size=32):
     """Pre-encode bank images (plus horizontal flips) through frozen VAE for 3-5x faster Stage-2 training."""
     t0 = time.time()
@@ -231,17 +278,32 @@ def main():
         if n_total < 32:
             raise RuntimeError("Encoded latent dataset too small")
         print(f"Resuming Stage-2 ({args.tier} CrossAttn DiT) on {n_total:,} images -> {args.dit_steps:,} steps!", flush=True)
+        live_z, live_zf, live_meta = [], [], []
+        ingest_live_visual_inbox(vc, args.ckpt_dir, args.img_size, live_z, live_zf, live_meta)
         while vc.dit_steps < args.dit_steps:
             for acc_i in range(grad_accum):
-                idxs = random.sample(range(n_total), min(vc.dit_batch_size, n_total))
+                bs = min(vc.dit_batch_size, n_total)
+                n_live = min(2 if bs >= 8 else 1, len(live_z)) if live_z else 0
+                idxs = random.sample(range(n_total), bs - n_live)
                 flips = [random.random() < 0.5 for _ in idxs]
                 use_short = [random.random() < 0.35 for _ in idxs]
-                c = torch.stack([meta[i][1] if sh else meta[i][0] for i, sh in zip(idxs, use_short)], dim=0)
-                toks = torch.stack([meta[i][3] if sh else meta[i][2] for i, sh in zip(idxs, use_short)], dim=0)
-                z0 = torch.stack([zf_list[i] if fl else z_list[i] for i, fl in zip(idxs, flips)], dim=0)
+                c_list = [meta[i][1] if sh else meta[i][0] for i, sh in zip(idxs, use_short)]
+                t_list = [meta[i][3] if sh else meta[i][2] for i, sh in zip(idxs, use_short)]
+                z_batch = [zf_list[i] if fl else z_list[i] for i, fl in zip(idxs, flips)]
+                for _ in range(n_live):
+                    li = random.randrange(len(live_z))
+                    fl = random.random() < 0.5
+                    sh = random.random() < 0.35
+                    c_list.append(live_meta[li][1] if sh else live_meta[li][0])
+                    t_list.append(live_meta[li][3] if sh else live_meta[li][2])
+                    z_batch.append(live_zf[li] if fl else live_z[li])
+                c = torch.stack(c_list, dim=0)
+                toks = torch.stack(t_list, dim=0)
+                z0 = torch.stack(z_batch, dim=0)
                 vc.train_dit_step_latents(z0, c, token_ids=toks, grad_accum=grad_accum, accum_step=acc_i)
             if vc.dit_steps % 50 == 0:
-                print(f"[DiT-{args.tier} {vc.dit_steps}/{args.dit_steps}] loss={vc.dit_loss_ema:.4f} ({time.time()-t0:.0f}s)", flush=True)
+                ingest_live_visual_inbox(vc, args.ckpt_dir, args.img_size, live_z, live_zf, live_meta)
+                print(f"[DiT-{args.tier} {vc.dit_steps}/{args.dit_steps}] loss={vc.dit_loss_ema:.4f} live={len(live_z)} ({time.time()-t0:.0f}s)", flush=True)
             if vc.dit_steps % args.save_every == 0:
                 vc.save_checkpoint()
                 im = vc.imagine_v6("anime girl detailed illustration", steps=28, seed=42, n_drafts=2)

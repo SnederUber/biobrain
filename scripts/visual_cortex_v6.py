@@ -1077,6 +1077,23 @@ class VisualCortexV6:
                 "final_score": best_score,
                 "neg_prompt": bool(neg_prompt and neg_prompt.strip()),
             }
+            # Self-learning feedback loop: queue top self-critic creations (>=1.12) into live_visual_inbox (capped at 48)
+            if self.inference_only and best_img is not None and best_score >= 1.12:
+                try:
+                    import json as _json
+                    inbox = os.path.join(self.ckpt_dir, "live_visual_inbox")
+                    os.makedirs(inbox, exist_ok=True)
+                    existing_sp = [fn for fn in os.listdir(inbox) if fn.startswith("selfplay_") and fn.endswith(".png")]
+                    if len(existing_sp) < 48:
+                        stem = f"selfplay_{int(time.time())}_{best_seed}"
+                        img_p = os.path.join(inbox, stem + ".png")
+                        meta_p = os.path.join(inbox, stem + ".json")
+                        arr = (best_img.clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                        Image.fromarray(arr, mode="RGB").save(img_p)
+                        with open(meta_p, "w", encoding="utf-8") as mf:
+                            _json.dump({"label": clean_p[:200], "source": "self_play", "score": best_score, "ts": time.time()}, mf)
+                except Exception:
+                    pass
             return best_img
 
     # Compatibility adapter so art_cortex.py and colab_chat_server.py can use V6 seamlessly!
@@ -1087,13 +1104,38 @@ class VisualCortexV6:
         )
 
     def learn_from_image(self, raw_bytes, filename="", label="", train_steps=4):
-        """Online V6 visual learning from uploaded images (runs live VAE + DiT micro-steps)."""
+        """
+        Online V6 visual learning from uploaded images:
+          - In inference_only mode (web server alongside train_v6.py): saves image + caption into
+            `<ckpt_dir>/live_visual_inbox/` so train_v6.py encodes & learns it live with ZERO extra VRAM!
+          - In standalone training mode: runs live VAE/DiT micro-steps directly.
+        """
         if not self.ready or torch is None:
             return {"ok": False, "error": "VisualCortexV6 not ready"}
         im = _square(_load_rgb(raw_bytes), self.img_size)
         u8 = _to_u8_chw(im)
-        x = _u8_to_unit(u8).unsqueeze(0)
         cap = (label or os.path.splitext(filename)[0] or _v1_auto_caption(u8)).strip()
+        if self.inference_only:
+            import json as _json
+            inbox = os.path.join(self.ckpt_dir, "live_visual_inbox")
+            os.makedirs(inbox, exist_ok=True)
+            stem = f"user_{int(time.time() * 1000)}"
+            img_p = os.path.join(inbox, stem + ".png")
+            meta_p = os.path.join(inbox, stem + ".json")
+            im.save(img_p)
+            with open(meta_p, "w", encoding="utf-8") as mf:
+                _json.dump({"label": cap[:240], "source": "user_upload", "filename": filename[:120], "ts": time.time()}, mf)
+            return {
+                "ok": True,
+                "queued_for_live_training": True,
+                "inbox_file": os.path.basename(img_p),
+                "label": cap[:64],
+                "concepts_count": 0,
+                "styles_count": 0,
+                "flow_steps": self.dit_steps,
+                "flow_loss": round(self.dit_loss_ema, 4),
+            }
+        x = _u8_to_unit(u8).unsqueeze(0)
         c = _encode_visual_text(cap, 512, device="cpu").unsqueeze(0)
         toks = _encode_visual_token_ids(cap, device="cpu").unsqueeze(0)
         steps = max(1, min(16, int(train_steps)))
