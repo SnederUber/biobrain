@@ -82,6 +82,18 @@ TEXT_MAX_LEN = 32
 _ROPE_CACHE = {}
 
 
+def _clean_visual_prompt(prompt):
+    p = (prompt or "").strip()
+    p = re.sub(
+        r"^(?:please\s+)?(?:generate|draw|paint|sketch|render|create|make|imagine)\s+"
+        r"(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|artwork|illustration|drawing)?\s*(?:of\s+)?(?:an?\s+)?",
+        "",
+        p,
+        flags=re.I,
+    ).strip()
+    return p or (prompt or "").strip()
+
+
 def _encode_visual_token_ids(text, max_len=TEXT_MAX_LEN, vocab_size=TEXT_VOCAB_BUCKETS, device="cpu"):
     """
     Deterministic, 100% native ordered token-ID sequence for compositional cross-attention.
@@ -985,8 +997,9 @@ class VisualCortexV6:
             net.eval()
             self.vae.eval()
 
-            c_cond = _encode_visual_text(prompt, 512, device=self.device).unsqueeze(0)
-            tok_cond = _encode_visual_token_ids(prompt, device=self.device).unsqueeze(0)
+            clean_p = _clean_visual_prompt(prompt)
+            c_cond = _encode_visual_text(clean_p, 512, device=self.device).unsqueeze(0)
+            tok_cond = _encode_visual_token_ids(clean_p, device=self.device).unsqueeze(0)
             if neg_prompt and neg_prompt.strip():
                 c_uncond = _encode_visual_text(neg_prompt, 512, device=self.device).unsqueeze(0)
                 tok_uncond = _encode_visual_token_ids(neg_prompt, device=self.device).unsqueeze(0)

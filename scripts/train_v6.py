@@ -39,11 +39,101 @@ def _ensure_token_ids(item):
     return (item[0], item[1], item[2], item[2], bos_only, short_toks)
 
 
-def load_modern_dataset(img_size=256, cache_path=""):
+def _dataset_sources(scale="default"):
+    if scale == "large":
+        # 65,000 verified ungated high-res images (4.6x larger than default 14k!)
+        return [
+            ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl", "anime girl modern cel shaded full body illustration detailed background", 15000),
+            ("none-yet/anime-captions", "image", ("text",), "anime character", "anime character vibrant detailed art illustration", 30000),
+            ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 15000),
+            ("jxie/flickr8k", "image", ("caption_0",), "photograph", "photo realistic photograph", 5000),
+        ]
+    return [
+        ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl", "anime girl modern cel shaded full body illustration detailed background", 5000),
+        ("none-yet/anime-captions", "image", ("text",), "anime character", "anime character vibrant detailed art illustration", 4000),
+        ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 3000),
+        ("jxie/flickr8k", "image", ("caption_0",), "photograph", "photo realistic photograph", 2000),
+    ]
+
+
+def stream_and_encode_latents(vc, img_size=256, scale="large", latent_cache_file="", batch_size=32):
+    """
+    Stream up to 65,000+ HQ images and encode into fp16 VAE latents ON THE FLY
+    (discarding raw RGB pixels immediately -> uses ~2.5 GB RAM instead of 15+ GB!)
+    and optionally persist to `latent_cache_file` for instant <3s restarts.
+    """
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    if latent_cache_file and os.path.isfile(latent_cache_file):
+        t0 = time.time()
+        obj = torch.load(latent_cache_file, map_location="cpu", weights_only=False)
+        if obj.get("img_size") == img_size and obj.get("latents"):
+            print(f"Loaded {len(obj['latents']):,} pre-encoded latents from {latent_cache_file} in {time.time()-t0:.1f}s!", flush=True)
+            return obj["latents"], obj["latents_flip"], obj["meta"]
+
+    from datasets import load_dataset
+    sources = _dataset_sources(scale)
+    latents, latents_flip, meta = [], [], []
+    buf_x, buf_meta = [], []
+    t0 = time.time()
+
+    def _flush():
+        if not buf_x:
+            return
+        x = torch.stack(buf_x, dim=0)
+        xf = x.flip(-1)
+        z = vc.encode_latents_batch(x).cpu()
+        zf = vc.encode_latents_batch(xf).cpu()
+        for j in range(z.shape[0]):
+            latents.append(z[j])
+            latents_flip.append(zf[j])
+            meta.append(buf_meta[j])
+        buf_x.clear()
+        buf_meta.clear()
+
+    for repo, img_col, txt_cols, short_p, prefix, lim in sources:
+        ds = load_dataset(repo, split="train", streaming=True, token=False)
+        c_short = _encode_visual_text(short_p, 512, device="cpu")
+        t_short = _encode_visual_token_ids(short_p, device="cpu")
+        cnt = 0
+        for row in ds:
+            if cnt >= lim:
+                break
+            im = row.get(img_col)
+            if im is None:
+                continue
+            try:
+                im_sq = _square(im.convert("RGB"), img_size)
+                u_hi = _to_u8_chw(im_sq)
+                parts = [(row.get(tc) or "").strip()[:180] for tc in txt_cols if (row.get(tc) or "").strip()]
+                cap = f"{prefix} {' '.join(parts)} {_v1_auto_caption(u_hi)}".strip()
+                c_vec = _encode_visual_text(cap, 512, device="cpu")
+                t_vec = _encode_visual_token_ids(cap, device="cpu")
+                buf_x.append(_u8_to_unit(u_hi))
+                buf_meta.append((c_vec, c_short, t_vec, t_short))
+                cnt += 1
+                if len(buf_x) >= batch_size:
+                    _flush()
+                if cnt % 2000 == 0:
+                    print(f"  [Stream+Encode] {repo}: {cnt:,}/{lim:,} (total={len(latents):,}, {time.time()-t0:.0f}s)", flush=True)
+            except Exception:
+                continue
+        _flush()
+        print(f"Streamed & VAE-encoded {cnt:,} images from {repo} (total={len(latents):,})", flush=True)
+
+    if latent_cache_file and latents:
+        os.makedirs(os.path.dirname(latent_cache_file) or ".", exist_ok=True)
+        tmp = f"{latent_cache_file}.{os.getpid()}.tmp"
+        torch.save({"img_size": img_size, "scale": scale, "latents": latents, "latents_flip": latents_flip, "meta": meta}, tmp)
+        os.replace(tmp, latent_cache_file)
+        print(f"Saved {len(latents):,} latents cache -> {latent_cache_file}", flush=True)
+    return latents, latents_flip, meta
+
+
+def load_modern_dataset(img_size=256, cache_path="", scale="default"):
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     cand_paths = [p for p in (cache_path, "/content/hai/hf_base_cache_v3.pt") if p]
     for cp in cand_paths:
-        if img_size == 256 and os.path.isfile(cp):
+        if img_size == 256 and scale == "default" and os.path.isfile(cp):
             cached = torch.load(cp, map_location="cpu", weights_only=False)
             items = cached.get("items") or []
             if items:
@@ -51,12 +141,7 @@ def load_modern_dataset(img_size=256, cache_path=""):
                 return [_ensure_token_ids(it) for it in items]
 
     from datasets import load_dataset
-    sources = [
-        ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl", "anime girl modern cel shaded full body illustration detailed background", 5000),
-        ("none-yet/anime-captions", "image", ("text",), "anime character", "anime character vibrant detailed art illustration", 4000),
-        ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 3000),
-        ("jxie/flickr8k", "image", ("caption_0",), "photograph", "photo realistic photograph", 2000),
-    ]
+    sources = _dataset_sources(scale)
     bank = []
     for repo, img_col, txt_cols, short_p, prefix, lim in sources:
         ds = load_dataset(repo, split="train", streaming=True, token=False)
@@ -122,6 +207,8 @@ def main():
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--polish-decoder-steps", type=int, default=0, help="Fine-tune ONLY the VAE decoder (encoder frozen -> zero DiT drift!)")
+    ap.add_argument("--dataset-scale", default="default", choices=["default", "large"], help="default=14k images, large=65k images")
+    ap.add_argument("--latent-cache-file", default="", help="Optional disk file to save/load pre-encoded Stage-2 fp16 latents")
     args = ap.parse_args()
 
     vc = VisualCortexV6(ckpt_dir=args.ckpt_dir, tier=args.tier, img_size=args.img_size)
@@ -130,7 +217,38 @@ def main():
     vc.start()
     print("VisualCortexV6 initialized:", vc.snapshot(), flush=True)
 
-    bank = load_modern_dataset(img_size=args.img_size, cache_path=args.cache_path)
+    t0 = time.time()
+    # Fast low-RAM streaming latent path when Stage-1 VAE is already complete and we want 65k+ Stage-2 images!
+    if vc.vae_steps >= args.vae_steps and args.polish_decoder_steps <= 0 and (args.dataset_scale == "large" or args.latent_cache_file):
+        z_list, zf_list, meta = stream_and_encode_latents(
+            vc, img_size=args.img_size, scale=args.dataset_scale,
+            latent_cache_file=args.latent_cache_file, batch_size=max(16, vc.vae_batch_size),
+        )
+        grad_accum = max(1, int(args.grad_accum))
+        n_total = len(z_list)
+        if n_total < 32:
+            raise RuntimeError("Encoded latent dataset too small")
+        print(f"Resuming Stage-2 ({args.tier} CrossAttn DiT) on {n_total:,} images -> {args.dit_steps:,} steps!", flush=True)
+        while vc.dit_steps < args.dit_steps:
+            for acc_i in range(grad_accum):
+                idxs = random.sample(range(n_total), min(vc.dit_batch_size, n_total))
+                flips = [random.random() < 0.5 for _ in idxs]
+                use_short = [random.random() < 0.35 for _ in idxs]
+                c = torch.stack([meta[i][1] if sh else meta[i][0] for i, sh in zip(idxs, use_short)], dim=0)
+                toks = torch.stack([meta[i][3] if sh else meta[i][2] for i, sh in zip(idxs, use_short)], dim=0)
+                z0 = torch.stack([zf_list[i] if fl else z_list[i] for i, fl in zip(idxs, flips)], dim=0)
+                vc.train_dit_step_latents(z0, c, token_ids=toks, grad_accum=grad_accum, accum_step=acc_i)
+            if vc.dit_steps % 50 == 0:
+                print(f"[DiT-{args.tier} {vc.dit_steps}/{args.dit_steps}] loss={vc.dit_loss_ema:.4f} ({time.time()-t0:.0f}s)", flush=True)
+            if vc.dit_steps % args.save_every == 0:
+                vc.save_checkpoint()
+                im = vc.imagine_v6("anime girl detailed illustration", steps=28, seed=42, n_drafts=2)
+                out_p = os.path.join(args.ckpt_dir, f"v6_{args.tier}_sample_{vc.dit_steps}.png")
+                Image.fromarray((im.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)).save(out_p)
+                print(f"Saved sample -> {out_p}", flush=True)
+        return
+
+    bank = load_modern_dataset(img_size=args.img_size, cache_path=args.cache_path, scale=args.dataset_scale)
     if len(bank) < 32:
         raise RuntimeError("Dataset too small to train V6")
 
