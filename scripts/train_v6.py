@@ -222,8 +222,10 @@ def main():
     if vc.vae_steps >= args.vae_steps and args.polish_decoder_steps <= 0 and (args.dataset_scale == "large" or args.latent_cache_file):
         z_list, zf_list, meta = stream_and_encode_latents(
             vc, img_size=args.img_size, scale=args.dataset_scale,
-            latent_cache_file=args.latent_cache_file, batch_size=max(16, vc.vae_batch_size),
+            latent_cache_file=args.latent_cache_file, batch_size=min(4, vc.vae_batch_size) if args.img_size >= 512 else max(16, vc.vae_batch_size),
         )
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         grad_accum = max(1, int(args.grad_accum))
         n_total = len(z_list)
         if n_total < 32:
