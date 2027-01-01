@@ -27,6 +27,57 @@ def main():
     ksm.bootstrap("data", "data", ckpt_dir=args.ckpt_dir, epochs=1)
     print("KSM-20B-V3 ready:", ksm.snapshot(), flush=True)
 
+    # Seed real multi-turn human chat (OpenAssistant/oasst1) + exact arithmetic/logic pairs
+    # so KSM learns natural conversation & math purely in its neural weights (zero hardcoded rules!)
+    def _seed_extra_chat_and_math():
+        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+        math_pairs = []
+        for _ in range(3000):
+            op = random.choice(["+", "-", "*"])
+            if op == "*":
+                a, b = random.randint(0, 25), random.randint(0, 25)
+                ans = a * b
+            elif op == "-":
+                a, b = random.randint(1, 200), random.randint(0, 150)
+                ans = a - b
+            else:
+                a, b = random.randint(0, 200), random.randint(0, 200)
+                ans = a + b
+            q_fmt = random.choice([f"What is {a} {op} {b}?", f"What is {a}{op}{b}", f"Compute {a} {op} {b}", f"{a} {op} {b} ="])
+            math_pairs.append(f"[Chat] User: {q_fmt}\nAssistant: {a} {op} {b} equals {ans}.")
+        with ksm.lock:
+            ksm.corpus_lines.extend(math_pairs)
+        try:
+            from datasets import load_dataset
+            ds = load_dataset("OpenAssistant/oasst1", split="train", streaming=True, token=False)
+            msgs = {}
+            added_chat = 0
+            for row in ds:
+                if row.get("lang") != "en":
+                    continue
+                mid = row.get("message_id")
+                pid = row.get("parent_id")
+                role = row.get("role")
+                txt = (row.get("text") or "").strip()
+                if not txt or len(txt) < 3:
+                    continue
+                msgs[mid] = (role, txt[:600])
+                if role == "assistant" and pid in msgs and msgs[pid][0] == "prompter":
+                    doc = f"[Chat] User: {msgs[pid][1][:300]}\nAssistant: {txt[:900]}"
+                    with ksm.lock:
+                        ksm.corpus_lines.append(doc)
+                        if len(ksm.corpus_lines) > 48000:
+                            ksm.corpus_lines.pop(0)
+                    added_chat += 1
+                    if added_chat >= 8000:
+                        break
+            print(f"KSM-20B-V3 loaded {added_chat:,} real OpenAssistant human chat turns + 3,000 math pairs!", flush=True)
+        except Exception as e:
+            print(f"KSM extra chat seed note: {e}", flush=True)
+
+    import threading
+    threading.Thread(target=_seed_extra_chat_and_math, daemon=True).start()
+
     # Wait briefly for initial multi-domain HF samples to stream in
     t_wait = time.time()
     while (len(getattr(ksm, "python_corpus", [])) < 100 or len(ksm.corpus_lines) < 200) and (time.time() - t_wait < 45):
