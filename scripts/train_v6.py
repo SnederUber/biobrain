@@ -40,6 +40,12 @@ def _ensure_token_ids(item):
 
 
 def _dataset_sources(scale="default"):
+    if scale == "aesthetic":
+        # Stage-3 High-Aesthetic 1024px-only curation (25,000 crispest images, zero blurry flickr8k!)
+        return [
+            ("alfredplpl/anime-with-caption-cc0", "image", ("phi3_caption", "prompt"), "anime girl", "anime girl modern cel shaded full body illustration detailed background", 15000),
+            ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 10000),
+        ]
     if scale == "large":
         # 65,000 verified ungated high-res images (4.6x larger than default 14k!)
         return [
@@ -54,6 +60,64 @@ def _dataset_sources(scale="default"):
         ("brivangl/midjourney-v6-llava", "image", ("prompt", "llava"), "cinematic scene", "cinematic high aesthetic detailed scene", 3000),
         ("jxie/flickr8k", "image", ("caption_0",), "photograph", "photo realistic photograph", 2000),
     ]
+
+
+def polish_vae_decoder_streaming(vc, img_size=512, polish_steps=2500, n_images=2400):
+    """
+    Low-RAM 512x512 Decoder-Only VAE Polish: streams `n_images` crisp 1024px images,
+    resizes to `img_size`, freezes the VAE encoder 100% (ZERO DiT drift!), and polishes
+    ONLY the VAE decoder before freeing all RGB pixels from RAM.
+    """
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    from datasets import load_dataset
+    sources = [
+        ("alfredplpl/anime-with-caption-cc0", "image", int(n_images * 0.65)),
+        ("brivangl/midjourney-v6-llava", "image", int(n_images * 0.35)),
+    ]
+    imgs = []
+    for repo, col, lim in sources:
+        ds = load_dataset(repo, split="train", streaming=True, token=False)
+        cnt = 0
+        for row in ds:
+            if cnt >= lim:
+                break
+            im = row.get(col)
+            if im is None:
+                continue
+            try:
+                imgs.append(_to_u8_chw(_square(im.convert("RGB"), img_size)))
+                cnt += 1
+            except Exception:
+                continue
+        print(f"  [VAE-Polish-Stream] Loaded {cnt:,} crisp {img_size}px images from {repo}", flush=True)
+    if len(imgs) < 32:
+        return
+    val_picks = imgs[:8]
+    tr_imgs = imgs[8:]
+    val_x = torch.stack([_u8_to_unit(p) for p in val_picks], dim=0).to(vc.device)
+    with torch.no_grad():
+        vc.vae.eval()
+        r0, _, _ = vc.vae(val_x, deterministic=True)
+        psnr0, edge0 = _compute_psnr_and_edge_fidelity(r0, val_x)
+    print(f"Starting {img_size}px Decoder-Only VAE Polish ({polish_steps} steps, encoder 100% frozen!) | Before: PSNR={psnr0:.2f} dB Edge-L1={edge0:.4f}", flush=True)
+    t0 = time.time()
+    bs = 4 if img_size >= 512 else min(16, vc.vae_batch_size)
+    for step in range(1, polish_steps + 1):
+        picks = random.sample(tr_imgs, min(bs, len(tr_imgs)))
+        x = torch.stack([_u8_to_unit(p.flip(-1) if random.random() < 0.5 else p) for p in picks], dim=0)
+        vc.train_vae_decoder_only_step(x, lr=8.0e-5)
+        if step % 250 == 0 or step == polish_steps:
+            with torch.no_grad():
+                vc.vae.eval()
+                rp, _, _ = vc.vae(val_x, deterministic=True)
+                psnr_p, edge_p = _compute_psnr_and_edge_fidelity(rp, val_x)
+            print(f"  [VAE-512-Polish {step}/{polish_steps}] PSNR={psnr_p:.2f} dB | Edge-L1={edge_p:.4f} | rec={vc.vae_loss_ema:.4f} ({time.time()-t0:.0f}s)", flush=True)
+        if step % 1000 == 0 or step == polish_steps:
+            vc.save_checkpoint()
+    del imgs, tr_imgs, val_picks, val_x
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print(f"{img_size}px Decoder-Only VAE Polish complete! Proceeding to Stage-3 DiT with 100% intact DiT weights...", flush=True)
 
 
 def stream_and_encode_latents(vc, img_size=256, scale="large", latent_cache_file="", batch_size=32):
@@ -254,7 +318,7 @@ def main():
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--polish-decoder-steps", type=int, default=0, help="Fine-tune ONLY the VAE decoder (encoder frozen -> zero DiT drift!)")
-    ap.add_argument("--dataset-scale", default="default", choices=["default", "large"], help="default=14k images, large=65k images")
+    ap.add_argument("--dataset-scale", default="default", choices=["default", "large", "aesthetic"], help="default=14k, large=65k, aesthetic=25k crisp 1024px-only")
     ap.add_argument("--latent-cache-file", default="", help="Optional disk file to save/load pre-encoded Stage-2 fp16 latents")
     args = ap.parse_args()
 
@@ -265,8 +329,10 @@ def main():
     print("VisualCortexV6 initialized:", vc.snapshot(), flush=True)
 
     t0 = time.time()
-    # Fast low-RAM streaming latent path when Stage-1 VAE is already complete and we want 65k+ Stage-2 images!
-    if vc.vae_steps >= args.vae_steps and args.polish_decoder_steps <= 0 and (args.dataset_scale == "large" or args.latent_cache_file):
+    # Fast low-RAM streaming latent path when Stage-1 VAE is already complete and we want 25k aesthetic or 65k large Stage-2 images!
+    if vc.vae_steps >= args.vae_steps and (args.dataset_scale in ("large", "aesthetic") or args.latent_cache_file):
+        if args.polish_decoder_steps > 0:
+            polish_vae_decoder_streaming(vc, img_size=args.img_size, polish_steps=args.polish_decoder_steps, n_images=2400)
         z_list, zf_list, meta = stream_and_encode_latents(
             vc, img_size=args.img_size, scale=args.dataset_scale,
             latent_cache_file=args.latent_cache_file, batch_size=min(4, vc.vae_batch_size) if args.img_size >= 512 else max(16, vc.vae_batch_size),
