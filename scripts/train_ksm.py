@@ -27,12 +27,18 @@ def main():
     ksm.bootstrap("data", "data", ckpt_dir=args.ckpt_dir, epochs=1)
     print("KSM-20B-V3 ready:", ksm.snapshot(), flush=True)
 
-    # Seed real multi-turn human chat (OpenAssistant/oasst1) + exact arithmetic/logic pairs
-    # so KSM learns natural conversation & math purely in its neural weights (zero hardcoded rules!)
+    # Dedicated non-evicting buffers for real human chat (OpenAssistant/oasst1) + exact arithmetic
+    math_chat_buf = []
+    human_chat_buf = []
+
     def _seed_extra_chat_and_math():
         os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-        math_pairs = []
-        for _ in range(3000):
+        # Include small everyday arithmetic (0..20) heavily + larger arithmetic (0..200)
+        for a in range(0, 21):
+            for b in range(0, 21):
+                math_chat_buf.append(f"[Chat] User: What is {a}+{b}\nAssistant: {a} + {b} = {a + b}.")
+                math_chat_buf.append(f"[Chat] User: What is {a} + {b}?\nAssistant: {a + b}.")
+        for _ in range(2000):
             op = random.choice(["+", "-", "*"])
             if op == "*":
                 a, b = random.randint(0, 25), random.randint(0, 25)
@@ -43,15 +49,12 @@ def main():
             else:
                 a, b = random.randint(0, 200), random.randint(0, 200)
                 ans = a + b
-            q_fmt = random.choice([f"What is {a} {op} {b}?", f"What is {a}{op}{b}", f"Compute {a} {op} {b}", f"{a} {op} {b} ="])
-            math_pairs.append(f"[Chat] User: {q_fmt}\nAssistant: {a} {op} {b} equals {ans}.")
-        with ksm.lock:
-            ksm.corpus_lines.extend(math_pairs)
+            q_fmt = random.choice([f"What is {a} {op} {b}?", f"What is {a}{op}{b}", f"Compute {a} {op} {b}"])
+            math_chat_buf.append(f"[Chat] User: {q_fmt}\nAssistant: {a} {op} {b} = {ans}.")
         try:
             from datasets import load_dataset
             ds = load_dataset("OpenAssistant/oasst1", split="train", streaming=True, token=False)
             msgs = {}
-            added_chat = 0
             for row in ds:
                 if row.get("lang") != "en":
                     continue
@@ -63,15 +66,10 @@ def main():
                     continue
                 msgs[mid] = (role, txt[:600])
                 if role == "assistant" and pid in msgs and msgs[pid][0] == "prompter":
-                    doc = f"[Chat] User: {msgs[pid][1][:300]}\nAssistant: {txt[:900]}"
-                    with ksm.lock:
-                        ksm.corpus_lines.append(doc)
-                        if len(ksm.corpus_lines) > 48000:
-                            ksm.corpus_lines.pop(0)
-                    added_chat += 1
-                    if added_chat >= 8000:
+                    human_chat_buf.append(f"[Chat] User: {msgs[pid][1][:300]}\nAssistant: {txt[:900]}")
+                    if len(human_chat_buf) >= 8000:
                         break
-            print(f"KSM-20B-V3 loaded {added_chat:,} real OpenAssistant human chat turns + 3,000 math pairs!", flush=True)
+            print(f"KSM-20B-V3 loaded {len(human_chat_buf):,} OpenAssistant chat turns + {len(math_chat_buf):,} math pairs (dedicated buffers)!", flush=True)
         except Exception as e:
             print(f"KSM extra chat seed note: {e}", flush=True)
 
@@ -87,14 +85,21 @@ def main():
     step_i = 0
     while ksm.train_steps < args.steps:
         py_buf = getattr(ksm, "python_corpus", [])
-        # 50% Coding (Python), 50% Business + Chatting + Reasoning!
-        if (step_i % 2 == 0) and len(py_buf) >= args.batch_size:
+        # Balanced 4-way mix: 35% Python, 25% OpenAssistant Human Chat, 15% Neural Arithmetic, 25% Business/Alpaca/Dolly
+        slot = step_i % 20
+        if slot < 7 and len(py_buf) >= args.batch_size:
             with ksm.lock:
                 s_before = ksm.train_steps
                 batch = random.sample(py_buf, args.batch_size)
                 ksm._train_batch_list(batch, epochs=1, batch_size=args.batch_size)
                 if ksm.train_steps > s_before:
                     ksm.python_train_steps += 1
+        elif slot < 12 and len(human_chat_buf) >= args.batch_size:
+            with ksm.lock:
+                ksm._train_batch_list(random.sample(human_chat_buf, args.batch_size), epochs=1, batch_size=args.batch_size)
+        elif slot < 15 and len(math_chat_buf) >= args.batch_size:
+            with ksm.lock:
+                ksm._train_batch_list(random.sample(math_chat_buf, args.batch_size), epochs=1, batch_size=args.batch_size)
         elif len(ksm.corpus_lines) >= args.batch_size:
             ksm.replay_step(batch_size=args.batch_size)
         else:

@@ -1088,6 +1088,8 @@ class SelfTrainedLangCortex:
                 self._ckpt_mtime = mt
                 return False
             with self.lock:
+                if "bpe" in data:
+                    self.bpe.load_state_dict(data["bpe"])
                 clean_state = {k: v for k, v in data["state"].items() if not (torch.is_floating_point(v) and not torch.isfinite(v).all())}
                 self.all_modules.load_state_dict(clean_state, strict=False)
                 self.train_steps = new_steps
