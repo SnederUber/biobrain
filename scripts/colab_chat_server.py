@@ -358,7 +358,7 @@ try:
         on_replay_callback=_on_replay,
         on_checkpoint_callback=_on_checkpoint,
     )
-    if LANG_CORTEX and CORTEX:
+    if LANG_CORTEX and CORTEX and os.environ.get("BIO_KSM_BRAIN_PREFIX", "0").strip() == "1":
         LANG_CORTEX.brain_vec_provider = CORTEX.get_brain_prefix_vector
         print("Spiking-to-Language Prefix Coupling ACTIVE (100B HINGF -> 4 MLA prefix tokens in KSM-20B-V3)", flush=True)
 except Exception as _ce:
