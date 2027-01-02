@@ -642,7 +642,7 @@ class VisualCortexV6:
             with self.lock:
                 self.vae.load_state_dict(data["vae"], strict=True)
                 dit_strict = bool(data.get("v6_rev", 1) >= 2)
-                self.dit_ema.load_state_dict(data.get("dit_ema", data["dit"]), strict=dit_strict)
+                self.dit_ema.load_state_dict(data.get("dit_ema") or data.get("dit"), strict=dit_strict)
                 if not self.inference_only:
                     self.dit.load_state_dict(data["dit"], strict=dit_strict)
                 if "disc" in data:
