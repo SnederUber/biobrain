@@ -620,14 +620,22 @@ class VisualCortexV6:
         self.ready = True
         return True
 
+    def _active_read_path(self):
+        if self.inference_only:
+            inf_p = os.path.join(self.ckpt_dir, f"visual_flow_cortex_v6_{self.tier}_inf.pt")
+            if os.path.isfile(inf_p):
+                return inf_p
+        return self.ckpt_path
+
     def _load_weights_from_disk(self, load_opts=True):
-        if not os.path.isfile(self.ckpt_path):
+        read_path = self._active_read_path()
+        if not os.path.isfile(read_path):
             return False
         try:
-            mtime = os.path.getmtime(self.ckpt_path)
+            mtime = os.path.getmtime(read_path)
         except OSError:
             return False
-        data = ckpt_io.load(self.ckpt_path)
+        data = ckpt_io.load(read_path)
         if data is None or data.get("tier") != self.tier:
             return False
         try:
@@ -675,10 +683,11 @@ class VisualCortexV6:
 
     def reload_if_newer(self):
         """Hot-reload latest V6 EMA weights whenever background train_v6.py saves a new checkpoint."""
-        if not os.path.isfile(self.ckpt_path):
+        read_path = self._active_read_path()
+        if not os.path.isfile(read_path):
             return False
         try:
-            mtime = os.path.getmtime(self.ckpt_path)
+            mtime = os.path.getmtime(read_path)
         except OSError:
             return False
         if mtime > self._ckpt_mtime + 1.0:
@@ -714,6 +723,26 @@ class VisualCortexV6:
             tmp = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
             torch.save(payload, tmp)
             os.replace(tmp, target_path)
+            # Also write a tiny ~2.3 GB bf16 inference-only sidecar so web server hot-reloads in <1s without 17 GB RAM spikes!
+            inf_path = os.path.join(os.path.dirname(target_path) or ".", f"visual_flow_cortex_v6_{self.tier}_inf.pt")
+            inf_payload = {
+                "v6_rev": 2,
+                "tier": self.tier,
+                "img_size": self.img_size,
+                "vae_steps": self.vae_steps,
+                "dit_steps": self.dit_steps,
+                "vae_loss_ema": self.vae_loss_ema,
+                "vae_fft_ema": self.vae_fft_ema,
+                "dit_loss_ema": self.dit_loss_ema,
+                "gan_d_loss_ema": self.gan_d_loss_ema,
+                "latent_scale": self.latent_scale,
+                "vae": {k: (v.to(torch.bfloat16) if torch.is_floating_point(v) else v) for k, v in payload["vae"].items()},
+                "dit_ema": {k: (v.to(torch.bfloat16) if torch.is_floating_point(v) else v) for k, v in payload["dit_ema"].items()},
+                "disc": {k: (v.to(torch.bfloat16) if torch.is_floating_point(v) else v) for k, v in payload["disc"].items()},
+            }
+            tmp_inf = f"{inf_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            torch.save(inf_payload, tmp_inf)
+            os.replace(tmp_inf, inf_path)
         return True
 
     def _dit_lr_for_step(self, step):
