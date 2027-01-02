@@ -716,6 +716,10 @@ class LiveEmbodiedCortex:
                     self.syn_spine_vol[:target_m:8][sprout] = 0.35
 
         self.gwt_latent = 0.65 * self.gwt_latent + 0.35 * gwt_acc
+        if not torch.isfinite(self.gwt_latent).all():
+            self.gwt_latent.zero_()
+        if not torch.isfinite(self.mod_rate).all():
+            torch.nan_to_num_(self.mod_rate, nan=0.15, posinf=1.0, neginf=0.0)
         self.stats["ticks"] += 1
         self.stats["structural_rewires"] += rewires
         self.stats["microglia_prunes"] += prunes
@@ -725,7 +729,10 @@ class LiveEmbodiedCortex:
                 torch.cuda.synchronize()
             dt_ms = (time.perf_counter() - t0) * 1000.0
             mean_rate = self._flush_stats()
-            total_spikes = int(adex_spikes_t.item())
+            if not math.isfinite(mean_rate):
+                mean_rate = 0.15
+            sp_val = float(adex_spikes_t.item())
+            total_spikes = int(sp_val) if math.isfinite(sp_val) else 0
             census_spikes = int(mean_rate * float(self.total_neurons) * 0.25 * float(window_mult)) + total_spikes
             self.stats["last_cycle_ms"] = round(dt_ms, 1)
             self.stats["last_spikes"] = census_spikes
