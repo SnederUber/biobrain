@@ -1162,7 +1162,8 @@ class SelfTrainedLangCortex:
                 last_logits = logits[0, -1, :].float()
 
                 for _ in range(max_tokens):
-                    pick = self._sample_next_token(last_logits, ids[-48:], temp=temp, top_p=top_p, rep_penalty=rep_penalty)
+                    # Only apply repetition penalty to newly generated tokens (gen_ids), NEVER to prompt tokens!
+                    pick = self._sample_next_token(last_logits, gen_ids[-48:], temp=temp, top_p=top_p, rep_penalty=rep_penalty)
                     if pick == 3:
                         break
                     ids.append(pick)
